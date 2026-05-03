@@ -20,12 +20,16 @@ interface ValidationRequestBody {
   relayToken: string;
   role: RelayRole;
   workspaceId: string;
+  projectMachineBindingId?: string;
 }
 
 const AdmissionClaimsSchema = z
   .object({
     clientId: z.string().min(1).max(128).optional(),
     userId: z.string().min(1).max(128).optional(),
+    installId: z.string().min(1).max(128).optional(),
+    projectMachineBindingId: z.string().min(1).max(128).optional(),
+    machineId: z.string().min(1).max(255).optional(),
     role: z.enum(['workspace-daemon', 'client']).optional(),
     workspaceId: z.string().min(1).max(128).optional(),
     scope: z.enum(['runtime', 'pairing']).optional(),
@@ -131,9 +135,9 @@ function postJson(
 
 export async function validateAdmission(
   config: RelayConfig,
-  payload: { token: string; role: RelayRole; workspaceId: string },
+  payload: { token: string; role: RelayRole; workspaceId: string; projectMachineBindingId?: string },
 ): Promise<AdmissionResult> {
-  const validateUrl = new URL('/api/internal/relay/validate', config.serverUrl);
+  const validateUrl = new URL('/api/runtime/internal/relay/validate', config.serverUrl);
   const rejectUnauthorized = resolveServerTlsRejectUnauthorized(
     validateUrl.toString(),
     config.serverTlsVerify,
@@ -160,6 +164,7 @@ export async function validateAdmission(
         relayToken: payload.token,
         role: payload.role,
         workspaceId: payload.workspaceId,
+        projectMachineBindingId: payload.projectMachineBindingId,
       },
       config.relayInternalKey
         ? {
