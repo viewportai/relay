@@ -5,8 +5,28 @@ import type { RelayConfig } from './config.js';
 import type { RelayLogger } from './logger.js';
 import type { RelayMetrics } from './metrics.js';
 import type { ConnectionRegistry } from './registry.js';
+import {
+  extractFrameProfile,
+  extractPairingRequestId,
+  isAllowedClientFrame,
+  isAllowedDaemonFrame,
+  isE2eeEnvelope,
+  isKeyExchangeInitFrame,
+  isKeyExchangeResponseFrame,
+  isKeyUpdateRequiredFrame,
+  isPairingClientFrame,
+  isPairingDaemonFrame,
+  parseFramePayload,
+  type FramePayload,
+} from './relay-frame-validation.js';
+import {
+  missingRuntimeTargetPayload,
+  runtimeScopeKey,
+} from './relay-status-payloads.js';
+import { resolveConnectionAdmission } from './relay-connection-admission.js';
+import { routeClientMessageWithoutLocalDaemon } from './relay-runtime-routing.js';
 import { FixedWindowRateLimiter, TokenBucketRateLimiter } from './security.js';
-import type { AdmissionClaims, RelayRole, RelayStatusPayload } from './types.js';
+import type { AdmissionClaims, RelayRole } from './types.js';
 
 interface RelayRoutingContext {
   config: RelayConfig;
@@ -30,7 +50,6 @@ interface RelayRoutingContext {
   daemonFrameLimiter?: TokenBucketRateLimiter;
 }
 
-type FramePayload = Record<string, unknown>;
 const PAIRING_REQUEST_TTL_MS = 2 * 60_000;
 const KEY_EXCHANGE_REQUEST_TTL_MS = 2 * 60_000;
 const SESSION_OWNER_TTL_MS = 30 * 60_000;
@@ -44,303 +63,8 @@ const controlLimiterCache = new WeakMap<
 >();
 const daemonLimiterCache = new WeakMap<RelayRoutingContext, TokenBucketRateLimiter>();
 
-function runtimeScopeKey(workspaceId: string, projectMachineBindingId?: string): string {
-  return projectMachineBindingId ? `${workspaceId}:${projectMachineBindingId}` : workspaceId;
-}
-
-function parseFramePayload(text: string): FramePayload | null {
-  try {
-    const parsed = JSON.parse(text) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return null;
-    }
-    return parsed as FramePayload;
-  } catch {
-    return null;
-  }
-}
-
-function isE2eeEnvelope(frame: FramePayload): boolean {
-  return (
-    frame['type'] === 'e2ee' &&
-    frame['version'] === 2 &&
-    (frame['profile'] === 'noise-ik' || frame['profile'] === 'noise-ikpsk2') &&
-    typeof frame['sessionId'] === 'string' &&
-    typeof frame['epoch'] === 'number' &&
-    Number.isInteger(frame['epoch']) &&
-    (frame['epoch'] as number) >= 1 &&
-    typeof frame['seq'] === 'number' &&
-    Number.isInteger(frame['seq']) &&
-    (frame['seq'] as number) >= 1 &&
-    typeof frame['iv'] === 'string' &&
-    typeof frame['tag'] === 'string' &&
-    typeof frame['ciphertext'] === 'string'
-  );
-}
-
-function isClientControlFrame(frame: FramePayload): boolean {
-  if (
-    frame['type'] === 'relay_key_exchange_init' &&
-    frame['version'] === 3 &&
-    (frame['profile'] === 'noise-ik' || frame['profile'] === 'noise-ikpsk2') &&
-    typeof frame['requestId'] === 'string' &&
-    typeof frame['clientEphemeralPublicKey'] === 'string' &&
-    typeof frame['encryptedClientStatic'] === 'string'
-  ) {
-    if (
-      frame['profile'] === 'noise-ikpsk2' &&
-      (typeof frame['pairingPeerId'] !== 'string' || frame['pairingPeerId'].trim().length === 0)
-    ) {
-      return false;
-    }
-    return true;
-  }
-
-  if (
-    frame['type'] === 'relay_key_exchange_init' &&
-    frame['version'] === 2 &&
-    (frame['profile'] === 'noise-ik' || frame['profile'] === 'noise-ikpsk2') &&
-    typeof frame['requestId'] === 'string' &&
-    typeof frame['clientPublicKey'] === 'string' &&
-    typeof frame['clientNonce'] === 'string' &&
-    typeof frame['clientProof'] === 'string'
-  ) {
-    if (
-      frame['profile'] === 'noise-ikpsk2' &&
-      (typeof frame['pairingPeerId'] !== 'string' || frame['pairingPeerId'].trim().length === 0)
-    ) {
-      return false;
-    }
-    return true;
-  }
-
-  return false;
-}
-
-function isDaemonControlFrame(frame: FramePayload): boolean {
-  if (
-    frame['type'] === 'relay_key_update_required' &&
-    typeof frame['sessionId'] === 'string' &&
-    typeof frame['nextEpoch'] === 'number'
-  ) {
-    return true;
-  }
-  if (
-    frame['type'] === 'relay_key_exchange_response' &&
-    frame['version'] === 3 &&
-    (frame['profile'] === 'noise-ik' || frame['profile'] === 'noise-ikpsk2') &&
-    typeof frame['requestId'] === 'string' &&
-    typeof frame['daemonPublicKey'] === 'string' &&
-    typeof frame['daemonEphemeralPublicKey'] === 'string' &&
-    typeof frame['encryptedMetadata'] === 'string' &&
-    typeof frame['sessionId'] === 'string' &&
-    typeof frame['epoch'] === 'number' &&
-    Number.isInteger(frame['epoch']) &&
-    (frame['epoch'] as number) >= 1 &&
-    typeof frame['proof'] === 'string'
-  ) {
-    return true;
-  }
-
-  return (
-    frame['type'] === 'relay_key_exchange_response' &&
-    frame['version'] === 2 &&
-    (frame['profile'] === 'noise-ik' || frame['profile'] === 'noise-ikpsk2') &&
-    typeof frame['requestId'] === 'string' &&
-    typeof frame['daemonNonce'] === 'string' &&
-    typeof frame['sessionId'] === 'string' &&
-    typeof frame['epoch'] === 'number' &&
-    typeof frame['proof'] === 'string'
-  );
-}
-
-function isPairingOfferRequestFrame(frame: FramePayload): boolean {
-  return (
-    frame['type'] === 'relay_pairing_offer_request' &&
-    typeof frame['requestId'] === 'string' &&
-    frame['requestId'].trim().length > 0 &&
-    typeof frame['clientChannelPublicKey'] === 'string' &&
-    frame['clientChannelPublicKey'].trim().length > 0 &&
-    (typeof frame['ttlSeconds'] === 'undefined' ||
-      (typeof frame['ttlSeconds'] === 'number' &&
-        Number.isInteger(frame['ttlSeconds']) &&
-        (frame['ttlSeconds'] as number) >= 30 &&
-        (frame['ttlSeconds'] as number) <= 3600))
-  );
-}
-
-function isPairingRedeemRequestFrame(frame: FramePayload): boolean {
-  return (
-    frame['type'] === 'relay_pairing_redeem_request' &&
-    typeof frame['requestId'] === 'string' &&
-    frame['requestId'].trim().length > 0 &&
-    typeof frame['offerId'] === 'string' &&
-    frame['offerId'].trim().length > 0 &&
-    typeof frame['encIv'] === 'string' &&
-    frame['encIv'].trim().length > 0 &&
-    typeof frame['encTag'] === 'string' &&
-    frame['encTag'].trim().length > 0 &&
-    typeof frame['encCiphertext'] === 'string' &&
-    frame['encCiphertext'].trim().length > 0
-  );
-}
-
-function isPairingResponseFrame(frame: FramePayload): boolean {
-  const type = frame['type'];
-  if (type !== 'relay_pairing_offer_response' && type !== 'relay_pairing_redeem_response') {
-    return false;
-  }
-  if (typeof frame['requestId'] !== 'string' || frame['requestId'].trim().length === 0) {
-    return false;
-  }
-  if (typeof frame['ok'] !== 'boolean') return false;
-  if (frame['ok'] === false) {
-    return typeof frame['errorCode'] === 'string' && frame['errorCode'].trim().length > 0;
-  }
-  if (type === 'relay_pairing_offer_response') {
-    return (
-      typeof frame['daemonChannelPublicKey'] === 'string' &&
-      frame['daemonChannelPublicKey'].trim().length > 0 &&
-      typeof frame['encIv'] === 'string' &&
-      frame['encIv'].trim().length > 0 &&
-      typeof frame['encTag'] === 'string' &&
-      frame['encTag'].trim().length > 0 &&
-      typeof frame['encCiphertext'] === 'string' &&
-      frame['encCiphertext'].trim().length > 0
-    );
-  }
-  return true;
-}
-
-function extractPairingRequestId(frame: FramePayload): string | null {
-  if (isPairingOfferRequestFrame(frame) || isPairingRedeemRequestFrame(frame)) {
-    return (frame['requestId'] as string).trim();
-  }
-  if (isPairingResponseFrame(frame)) {
-    return (frame['requestId'] as string).trim();
-  }
-  return null;
-}
-
-function isPairingClientFrame(frame: FramePayload): boolean {
-  return isPairingOfferRequestFrame(frame) || isPairingRedeemRequestFrame(frame);
-}
-
-function isPairingDaemonFrame(frame: FramePayload): boolean {
-  return isPairingResponseFrame(frame);
-}
-
-function isKeyExchangeInitFrame(frame: FramePayload): boolean {
-  return isClientControlFrame(frame) && frame['type'] === 'relay_key_exchange_init';
-}
-
-function isKeyExchangeResponseFrame(frame: FramePayload): boolean {
-  return isDaemonControlFrame(frame) && frame['type'] === 'relay_key_exchange_response';
-}
-
-function isKeyUpdateRequiredFrame(frame: FramePayload): boolean {
-  return isDaemonControlFrame(frame) && frame['type'] === 'relay_key_update_required';
-}
-
-function isAllowedClientFrame(text: string): boolean {
-  const frame = parseFramePayload(text);
-  if (!frame) return false;
-  return isE2eeEnvelope(frame) || isClientControlFrame(frame) || isPairingClientFrame(frame);
-}
-
-function isAllowedDaemonFrame(text: string): boolean {
-  const frame = parseFramePayload(text);
-  if (!frame) return false;
-  return isE2eeEnvelope(frame) || isDaemonControlFrame(frame) || isPairingDaemonFrame(frame);
-}
-
-function extractFrameProfile(frame: FramePayload): 'noise-ik' | 'noise-ikpsk2' | null {
-  const profile = frame['profile'];
-  if (profile === 'noise-ik' || profile === 'noise-ikpsk2') return profile;
-  return null;
-}
-
 function profileStrength(profile: 'noise-ik' | 'noise-ikpsk2'): number {
   return profile === 'noise-ikpsk2' ? 2 : 1;
-}
-
-export function relayStatusPayload(workspaceId: string): RelayStatusPayload {
-  return {
-    type: 'relay_status',
-    code: 'DAEMON_UNAVAILABLE',
-    message: 'No machine runtime is connected for this project target',
-    workspaceId,
-  };
-}
-
-export function relayRedirectPayload(
-  workspaceId: string,
-  relayWsBaseUrl: string,
-  projectMachineBindingId?: string,
-): RelayStatusPayload {
-  return {
-    type: 'relay_status',
-    code: 'RELAY_REDIRECT',
-    message: 'Workspace is assigned to a different relay instance',
-    workspaceId,
-    projectMachineBindingId,
-    relayWsBaseUrl,
-  };
-}
-
-async function routeClientMessageWithoutLocalDaemon(
-  context: RelayRoutingContext,
-  ws: WebSocket,
-  workspaceId: string,
-  projectMachineBindingId: string | undefined,
-  machineId: string | undefined,
-  clientId: string,
-  payload: string,
-): Promise<void> {
-  const { config, safeSend, metrics, logger } = context;
-  const { backplane } = context;
-  const preferred = await backplane.resolvePresence(workspaceId, projectMachineBindingId);
-  if (preferred && preferred.daemonConnected && preferred.relayId !== config.relayId) {
-    if (config.clientRedirectEnabled) {
-      safeSend(
-        ws,
-        JSON.stringify(relayRedirectPayload(workspaceId, preferred.relayWsBaseUrl, projectMachineBindingId)),
-      );
-    }
-    if (!projectMachineBindingId) {
-      safeSend(ws, JSON.stringify(relayStatusPayload(workspaceId)));
-      logger.warn('client_message_dropped', {
-        workspaceId,
-        clientId,
-        reason: 'missing_project_machine_binding',
-      });
-      return;
-    }
-    const published = await backplane.publishClientToDaemon(
-      workspaceId,
-      projectMachineBindingId,
-      machineId,
-      payload,
-      preferred.relayId,
-    );
-    if (published) {
-      metrics.increment('relay_client_messages_routed_bus_total');
-      logger.info('client_message_routed_bus', {
-        workspaceId,
-        clientId,
-        targetRelayId: preferred.relayId,
-      });
-      return;
-    }
-  }
-
-  metrics.increment('relay_client_messages_dropped_total');
-  safeSend(ws, JSON.stringify(relayStatusPayload(workspaceId)));
-  logger.warn('client_message_dropped', {
-    workspaceId,
-    clientId,
-    reason: 'daemon_unavailable',
-  });
 }
 
 function pruneStalePairingRequests(state: ReturnType<ConnectionRegistry['getOrCreate']>): void {
@@ -776,71 +500,24 @@ export function registerConnection(
     runtimeWorkspaceLimiter,
   } = context;
 
-  const clientScopeClaim = claims?.scope;
-  const claimedWorkspaceId = typeof claims?.workspaceId === 'string' ? claims.workspaceId.trim() : '';
-  if (claimedWorkspaceId === '') {
+  const admission = resolveConnectionAdmission({
+    role,
+    workspaceId,
+    requestedProjectMachineBindingId,
+    ip,
+    claims,
+  });
+  if (!admission.ok) {
     metrics.increment('relay_ws_connections_rejected_total');
-    logger.warn('connection_rejected', {
-      workspaceId,
-      role,
-      ip,
-      reason: 'missing_workspace_claim',
-    });
-    closeWithReason(ws, 4008, 'missing workspace claim');
-    return;
-  }
-  if (claimedWorkspaceId !== workspaceId) {
-    metrics.increment('relay_ws_connections_rejected_total');
-    logger.warn('connection_rejected', {
-      workspaceId,
-      claimedWorkspaceId,
-      role,
-      ip,
-      reason: 'workspace_claim_mismatch',
-    });
-    closeWithReason(ws, 4008, 'workspace claim mismatch');
-    return;
-  }
-  const claimedProjectMachineBindingId =
-    typeof claims?.projectMachineBindingId === 'string' ? claims.projectMachineBindingId.trim() : '';
-  if (requestedProjectMachineBindingId && claimedProjectMachineBindingId !== requestedProjectMachineBindingId) {
-    metrics.increment('relay_ws_connections_rejected_total');
-    logger.warn('connection_rejected', {
-      workspaceId,
-      requestedProjectMachineBindingId,
-      claimedProjectMachineBindingId,
-      role,
-      ip,
-      reason: 'project_machine_binding_claim_mismatch',
-    });
-    closeWithReason(ws, 4008, 'project machine claim mismatch');
-    return;
-  }
-  const projectMachineBindingId = claimedProjectMachineBindingId || requestedProjectMachineBindingId;
-  const machineId = typeof claims?.machineId === 'string' ? claims.machineId.trim() : undefined;
-  if (role === 'client' && clientScopeClaim !== 'runtime' && clientScopeClaim !== 'pairing') {
-    metrics.increment('relay_ws_connections_rejected_total');
-    logger.warn('client_connection_rejected', {
-      workspaceId,
-      ip,
-      reason: 'invalid_scope_claim',
-      scope: clientScopeClaim,
-    });
-    closeWithReason(ws, 4008, 'invalid scope claim');
-    return;
-  }
-  if ((role === 'workspace-daemon' || clientScopeClaim === 'runtime') && !projectMachineBindingId) {
-    metrics.increment('relay_ws_connections_rejected_total');
-    logger.warn('connection_rejected', {
-      workspaceId,
-      role,
-      ip,
-      reason: 'missing_project_machine_binding_claim',
-    });
-    closeWithReason(ws, 4008, 'missing project machine claim');
+    logger.warn(admission.logEvent, admission.logDetails);
+    if (admission.sendMissingRuntimeTarget) {
+      safeSend(ws, JSON.stringify(missingRuntimeTargetPayload(workspaceId)));
+    }
+    closeWithReason(ws, 4008, admission.closeReason);
     return;
   }
 
+  const { clientScopeClaim, projectMachineBindingId, machineId } = admission;
   const scopeKey = runtimeScopeKey(workspaceId, projectMachineBindingId);
   const state = registry.getOrCreate(scopeKey, {
     workspaceId,
@@ -1153,11 +830,13 @@ export function registerConnection(
       void routeClientMessageWithoutLocalDaemon(
         context,
         ws,
-        workspaceId,
-        projectMachineBindingId,
-        machineId,
-        clientId,
-        text,
+        {
+          workspaceId,
+          projectMachineBindingId,
+          machineId,
+          clientId,
+          payload: text,
+        },
       );
       return;
     }
