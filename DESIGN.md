@@ -50,9 +50,15 @@ createRelay(options: {
   limits?: Partial<RelayLimits>;          // wire 6.3 defaults
   trustedProxies?: string[];              // X-Forwarded-For honoured only from these
   adminToken?: string;                    // enables /metrics
+  publicUrl?: string;                     // the URL daemons dial; its origin binds registration (wire 6.1). Optional on loopback
+  name?: string;                          // reported in `registered`
   logger?: Logger; clock?: Clock;
 }): Relay
-interface Relay { listen(opts): Promise<{ url: string; port: number }>; handleUpgrade(req, socket, head): void; stats(): RelayStats; close(): Promise<void> }
+interface Relay {
+  listen(opts?: { port?; host?; tls? }): Promise<{ url: string; port: number; origin: string }>;
+  handleUpgrade(req, socket, head): void; handleRequest(req, res): void;   // bring your own server
+  readonly origin: string | undefined; stats(): RelayStats; close(): Promise<void>;
+}
 type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; hub?: string; ip: string }) =>
   Promise<{ ok: true; principal?: string } | { ok: false; code: "relay.unauthorized" | "relay.forbidden" }>;
 ```
@@ -63,7 +69,8 @@ openAdmission(): Admission                                                      
 ```
 
 CLI `viewport-relay` with flags or env `VIEWPORT_RELAY_*` (`TOKEN`, `DAEMON_TOKENS`, `VIEWER_TOKENS`, `HOST`,
-`PORT`, `ADMIN_TOKEN`, `TRUSTED_PROXIES`, `TLS_CERT`, `TLS_KEY`, limit overrides). `--token` admits both roles.
+`PORT`, `PUBLIC_URL`, `ADMIN_TOKEN`, `TRUSTED_PROXIES`, `TLS_CERT`, `TLS_KEY`, limit overrides such as
+`MAX_MESSAGE_BYTES`, or `--limit name=value`). `--token` admits both roles.
 Default port 7072 (daemon 7070, Console 7071). It refuses to start with no token unless bound to loopback with
 `--open`. Tokens are RFC 7230 `token` characters. The relay echoes only `viewport.relay.v1` as the WebSocket
 subprotocol. `relay.rate_limited` status frames carry `retry_after_ms`.
@@ -71,16 +78,17 @@ subprotocol. `relay.rate_limited` status frames carry `retry_after_ms`.
 ## 4. Module map
 
 ```
-src/index.ts         createRelay, types
-src/relay.ts         hub registry, connection multiplexing, backpressure
+src/index.ts         public exports
+src/relay.ts         createRelay: hub registry, connection multiplexing, backpressure, ping, metrics
 src/register.ts      challenge, X25519 proof check (node:crypto)
 src/admission.ts     tokenAdmission (constant-time compare over SHA-256 digests), openAdmission
 src/http.ts          /health, /metrics (admin token), 404 (ported split from owner-wip/2026 fc572ee)
 src/upgrade.ts       upgrade pipeline: rate limit, caps, path, auth, admit (same commit)
-src/limits.ts        fixed window and token bucket limiters (kept from 0.1)
-src/security.ts      trusted proxy IP resolution, constant-time compare (kept)
+src/limits.ts        RelayLimits defaults (wire 6.3), fixed window limiter (kept from 0.1; token bucket dropped, unused)
+src/security.ts      trusted proxy IP resolution (now walked from the right), constant-time compare (kept)
 src/frames.ts        daemon socket binary framing
-src/cli.ts           viewport-relay
+src/errors.ts        close codes, RelayError
+src/cli.ts, bin.ts   viewport-relay
 src/testing/         testRelay() (exported as @viewportai/relay/testing), fake daemon and viewer sockets
 ```
 
@@ -98,14 +106,49 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
 ## 6. Decisions
 
 - One process, in-memory state. Restart drops connections; daemons and viewers reconnect with backoff.
+- Strict readings of the contract (none change it):
+  - `public_url` must be a bare ws(s) origin: no path, query, fragment, credentials or trailing dot. Refused at startup.
+  - Refusals happen after the WebSocket upgrade so browsers see the close code: 4001, 4003, 4004, 4008 (with its
+    status frame first). Unknown paths are HTTP 404; an upgrade flood past twice the per-minute limit gets plain HTTP 429.
+  - Connection caps (total, per IP, per hub) refuse with `relay.rate_limited` / 4008, `retry_after_ms: 5000`.
+  - Auth: a non-bearer `Authorization`, two `auth.` entries, `auth.` without `viewport.relay.v1`, or header and
+    protocol tokens that disagree are 4001. Tokens are tchar and at least 16 characters.
+  - One register attempt per challenge, 10 s to answer; anything else before registration is 4010.
+  - A daemon `close` reaches the viewer as 4100 with the daemon's reason (clipped to 123 bytes), whatever code the
+    daemon put in the frame. A viewer text frame is closed with 1003.
+  - `ip_hash` = HMAC-SHA256(per-process salt, hub || 0 || ip), hex: stable per hub, not linkable across hubs.
+  - Buffer limit applies to each socket; a slow daemon socket is closed (hub offline), not throttled.
+  - On hub replacement viewers hear `hub_offline` then `hub_online` and get a new `conn` on the new socket.
 - The relay never parses `data` bodies. Hub ownership is proven, so a token holder cannot hijack another daemon's
   hub, and pairing goes through the daemon's key, so a malicious relay can deny service but cannot read or pair.
+
+## 7. Registration proof vector (wire 6.1)
+
+Pinned in `test/register.test.ts`; the daemon should pin the same. Keys are RFC 7748 section 6.1 (Alice = daemon,
+Bob = relay ephemeral). All hex.
+
+| Input | Value |
+|---|---|
+| daemon private | `77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a` |
+| daemon_key | `8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a` |
+| relay ephemeral private | `5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb` |
+| relay_key | `de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f` |
+| nonce | `000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f` |
+| relay URL dialed / relay_origin | `wss://Relay.Example:443/v1/daemon` / `wss://relay.example` |
+| X25519 shared | `4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742` |
+| HKDF key | `4a92042464566d2b14b080ccb4b1cd65fc6d569f7ca4613265497975b943abfe` |
+| proof | `d36b397ce02fefc99d02e5150d2576c7c5b89fc47fa2a93379f98b86134e267f` |
+| hub (daemon_id) | `vpd_gagjzfqdxevewopnhfml7esacf` |
 
 ## Build status
 
 - [x] image.yml neutralized (manual trigger, push input defaults to false)
 - [x] DESIGN.md, wire contract copy
-- [ ] Rewrite to wire v1 (register, multiplex, admission), port HTTP/upgrade split
-- [ ] Tooling: pnpm, biome, tsup, Makefile, CI on Node 22/24
+- [x] Rewrite to wire v1 (register, multiplex, admission), port HTTP/upgrade split (branch `m5/wire-v1`)
+- [x] testRelay() and fake daemon/viewer in `@viewportai/relay/testing`; `viewport-relay` CLI
+- [x] Tests: 103 (registration incl. a fixed proof vector cross-checked against the daemon's algorithm, hub
+      replacement, multiplexing, offline/online, limits and slow consumer, auth forms, HTTP, CLI); coverage 97% stmts
+- [x] Tooling: pnpm, biome, tsup, Makefile (`make check` green), CI on Node 22/24 (actions not yet pinned by SHA)
+- [ ] Dockerfile moved to pnpm but not built locally
 - [ ] Docs, examples, hygiene, CHANGELOG
 - [ ] Adversarial review clean

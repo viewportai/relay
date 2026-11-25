@@ -1,31 +1,25 @@
-FROM node:22-alpine AS deps
-WORKDIR /app
-COPY package.json package-lock.json ./
-RUN npm ci
-
 FROM node:22-alpine AS build
 WORKDIR /app
-COPY --from=deps /app/node_modules ./node_modules
-COPY package.json package-lock.json tsconfig.json ./
+RUN corepack enable
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY tsconfig.json tsup.config.ts ./
 COPY src ./src
-COPY tests ./tests
-COPY index.mjs ./
-COPY eslint.config.mjs ./
-RUN npm run build
+RUN pnpm exec tsup && pnpm prune --prod
 
 FROM node:22-alpine AS runtime
-LABEL org.opencontainers.image.source="https://github.com/viewportai/viewport"
-LABEL org.opencontainers.image.description="Viewport relay service"
+LABEL org.opencontainers.image.source="https://github.com/viewportai/relay"
+LABEL org.opencontainers.image.description="Viewport Relay: routes daemons to viewers (wire contract v1)"
 LABEL org.opencontainers.image.licenses="Apache-2.0"
 WORKDIR /app
 ENV NODE_ENV=production
-ENV HOST=0.0.0.0
-ENV PORT=7781
-COPY package.json package-lock.json ./
-RUN npm ci --omit=dev
+ENV VIEWPORT_RELAY_HOST=0.0.0.0
+ENV VIEWPORT_RELAY_PORT=7072
+COPY --from=build --chown=node:node /app/node_modules ./node_modules
 COPY --from=build --chown=node:node /app/dist ./dist
-COPY --chown=node:node package.json package-lock.json index.mjs ./
-EXPOSE 7781
-HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD wget -qO- "http://127.0.0.1:${PORT}/health" >/dev/null || exit 1
+COPY --chown=node:node package.json ./
+EXPOSE 7072
+HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 CMD wget -qO- "http://127.0.0.1:${VIEWPORT_RELAY_PORT}/health" >/dev/null || exit 1
 USER node
-CMD ["node", "dist/index.js"]
+# Needs VIEWPORT_RELAY_TOKEN (or DAEMON_TOKENS / VIEWER_TOKENS) and VIEWPORT_RELAY_PUBLIC_URL.
+CMD ["node", "dist/bin.js"]
