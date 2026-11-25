@@ -1,11 +1,18 @@
 name: Relay Image
 
+# Publishing is on hold until the owner approves a release.
+# This workflow only runs on an explicit manual trigger, and even then it
+# builds the image without pushing unless the operator sets push=true.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      push:
+        description: "Push the built image to GHCR (requires owner approval)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
 
 jobs:
   docker:
@@ -23,11 +30,10 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=ref,event=branch
             type=sha
 
       - name: Log in to GHCR
-        if: github.event_name != 'pull_request'
+        if: ${{ inputs.push }}
         uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -38,6 +44,6 @@ jobs:
         with:
           context: .
           file: ./Dockerfile
-          push: ${{ github.event_name != 'pull_request' }}
+          push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}

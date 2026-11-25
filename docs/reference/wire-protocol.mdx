@@ -1,0 +1,418 @@
+---
+title: Wire protocol
+description: The contract between a Viewport Daemon, a Viewport Relay and any viewer (Console, CLI, mobile, CI). Session stream, control, pairing and approvals.
+---
+
+Status: **In development**. Protocol id `viewport.daemon/v1`. This page is normative: the daemon, the relay and
+`@viewportai/daemon/client` implement exactly this, and the conformance vectors in `spec/conformance/` pin it.
+The same file lives in `viewportai/daemon` and `viewportai/relay`; the daemon copy is the source.
+
+## 1. Layers
+
+```
+L3  Session protocol    JSON messages: hello, sessions, events, control, approvals, pairing admin
+L2  Channel             Noise_IK (paired peers) or Noise_IKpsk1 (pairing), framed messages
+L1  Relay envelope      only when going through a relay: hub routing, connection multiplexing
+L0  Transport           WebSocket
+```
+
+A viewer reaches a daemon in one of three ways. L3 is identical in all three.
+
+| Path | URL | Layers | Auth | For |
+|---|---|---|---|---|
+| Local | `ws://127.0.0.1:7070/v1/ws` | L3 as WebSocket text frames | Bearer token from `~/.viewport/daemon/token` (0600) | The CLI and tools running as the same OS user |
+| Direct | `ws://<host>:7070/v1/connect` (or `wss://`) | L2 + L3 | Noise, paired peer key | A viewer on the same machine or LAN. Browsers on HTTPS origins can use Direct only to loopback or a `wss://` URL; use Relay otherwise |
+| Relay | `wss://<relay>/v1/viewer?hub=<daemon_id>` | L1 + L2 + L3 | Relay token, then Noise, paired peer key | Anything anywhere |
+
+The relay never sees L3. It routes ciphertext. Authorization to watch or control a daemon is decided by the daemon,
+from the peer list it keeps, never by the relay.
+
+Default ports: daemon 7070, Console 7071, relay 7072.
+
+## 2. Encoding rules
+
+- JSON is UTF-8. Keys Viewport defines are snake_case. User data (tool args, results, environment) is never
+  transformed.
+- Binary values in JSON (keys, output bytes) are base64url without padding (RFC 4648 section 5), named `*_b64`.
+- Timestamps are RFC 3339 UTC with millisecond precision. Durations are `*_ms` integers.
+- Ids: `ses_<ulid>` sessions, `apr_<ulid>` approvals, `off_<ulid>` pairing offers, `msg_<ulid>` messages. `daemon_id` and `peer_id` are
+  key fingerprints (section 5.1).
+- Readers ignore unknown fields and unknown event types. Writers never send fields this page does not define,
+  except inside `attributes` objects.
+- Limits: one L3 message is at most 60 KiB of UTF-8 (it must fit in one Noise message, 65535 bytes, with room for
+  the frame tag and the AEAD tag). A peer that receives an oversize message closes the channel with
+  `channel.message_too_large`.
+- Output framing: the daemon splits terminal output into `output` events. The 32 KiB limit applies to the encoded
+  event. The daemon splits on UTF-8 boundaries and uses `data_b64` for any chunk that is not valid UTF-8.
+
+## 3. L3: session protocol
+
+### 3.1 Requests and results
+
+The viewer sends requests. Every request has a client-chosen `id` (string, at most 64 chars, unique per
+connection). The daemon answers each request exactly once with a `result`.
+
+Ordering: the `result` of `session.subscribe` is sent before any `event` for that subscription. Requests may be
+pipelined; results may arrive out of order. Subscribing again replaces the cursor.
+
+```json
+{ "type": "session.subscribe", "id": "7", "session_id": "ses_01JDQ7...", "after_seq": 120 }
+{ "type": "result", "id": "7", "ok": true, "data": { "session": { "...": "SessionInfo" }, "earliest_seq": 1, "latest_seq": 130 } }
+{ "type": "result", "id": "8", "ok": false, "error": { "code": "daemon.session_not_found", "message": "No session ses_01..." } }
+```
+
+Errors always have the shape `{ "code", "message", "details"? }`. `details` is an object.
+
+The daemon also pushes messages with no `id`: `event`, `session.lagged`, `session.updated`, `bye`.
+
+### 3.2 Roles
+
+A connection has one role, fixed when it is authenticated.
+
+| Role | Granted to | May |
+|---|---|---|
+| `viewer` | Peers paired with `--role viewer` | `hello`, `sessions.list`, `session.subscribe`, `session.unsubscribe`, `session.events`, `ping` |
+| `controller` | Peers paired with `--role controller` (default), the local token | Everything a viewer may, plus `session.start`, `session.input`, `session.resize`, `session.interrupt`, `session.stop`, `approval.respond` |
+| `owner` | The local token only | Everything, plus `pair.offer`, `peers.list`, `peers.revoke` |
+
+A request outside the role fails with `daemon.forbidden`. The connection stays open.
+
+### 3.3 Requests
+
+| `type` | Fields | `data` on success | Role |
+|---|---|---|---|
+| `hello` | `protocols: string[]` (e.g. `["viewport.daemon/v1"]`), `client?: { name, version }` | `{ protocol, daemon: { id, name, version }, role, runners: RunnerInfo[] }` | viewer |
+| `sessions.list` | `status?: Status[]`, `limit?` (default 50, max 500), `before?: session_id` | `{ sessions: SessionInfo[] }`, newest first, strictly older than `before` when given | viewer |
+| `session.subscribe` | `session_id`, `after_seq?` (default 0) | `{ session, earliest_seq, latest_seq }`, then `event` pushes from `after_seq + 1` | viewer |
+| `session.unsubscribe` | `session_id` | `{}` | viewer |
+| `session.events` | `session_id`, `after_seq`, `limit?` (default 500, max 5000) | `{ events: Event[], earliest_seq, latest_seq }`: stored events with `seq > after_seq`, in order (`Event` is the `event` push without `type`) | viewer |
+| `session.start` | `runner`, `cwd`, `prompt?`, `command?`, `args?: string[]`, `name?`, `model?`, `terminal?`, `cols?`, `rows?`, `env?: { [k]: string }`, `idempotency_key?` | `{ session: SessionInfo }` | controller |
+| `session.input` | `session_id`, and exactly one of `text` (a prompt or a line for an agent) or `data_b64` (raw bytes for a terminal) | `{}` | controller |
+| `session.resize` | `session_id`, `cols` (1-1000), `rows` (1-1000) | `{}` | controller |
+| `session.interrupt` | `session_id` | `{}` | controller |
+| `session.stop` | `session_id`, `grace_ms?` (default 2000) | `{ session: SessionInfo }` once stopped | controller |
+| `approval.respond` | `approval_id`, `decision: "allow" \| "deny"`, `reason?`, `updated_input?` | `{ approval_id, decision, resolved_by }` | controller |
+| `pair.offer` | `role?` (default `controller`), `ttl_ms?` (default 600000, 30000 to 3600000), `relay_url?`, `direct_url?`, `name?` | `{ offer_id, link, expires_at }` | owner |
+| `peers.list` | none | `{ peers: PeerInfo[] }` | owner |
+| `peers.revoke` | `peer_id` | `{}` and every open channel of that peer is closed | owner |
+| `ping` | none | `{ at }` | viewer |
+
+`hello` is optional: the Noise handshake payload already carries the client's name and version. A daemon picks the
+first entry of `protocols` it speaks and fails with `daemon.invalid_request` if there is none.
+
+`session.start`: `command` and `args` are the program and its arguments for the `command` runner (`args` are extra
+CLI arguments for agent runners). `terminal` (default `true`) asks for a PTY. `env` is merged over the daemon's
+scrubbed child environment (section 7). Secrets should not be sent this way; configure them on the daemon.
+`idempotency_key` (at most 128 chars): the same key with the same intent (every other field) returns the same
+session; the same key with a different intent fails with `daemon.idempotency_conflict`.
+
+### 3.4 Pushes
+
+```json
+{ "type": "event", "session_id": "ses_01...", "seq": 131, "at": "2026-11-25T10:37:00.123Z", "event": { "type": "output", "stream": "pty", "data": "hello\r\n" } }
+{ "type": "session.lagged", "session_id": "ses_01...", "skipped_from_seq": 132, "resume_from_seq": 190 }
+{ "type": "session.updated", "session": { "...": "SessionInfo" } }
+{ "type": "bye", "reason": { "code": "daemon.shutting_down", "message": "..." } }
+```
+
+- `event` is sent only for sessions the connection subscribed to.
+- `session.lagged` is sent only for subscribed sessions, see 3.5.
+- `session.updated` is sent to every authenticated connection whenever a session is created, changes status, or its `pending_approvals` change, so
+  a session list stays live without subscribing to every stream.
+- `bye` precedes a deliberate close.
+
+### 3.5 Session stream and replay
+
+- `seq` starts at 1 per session and increases by exactly 1. The daemon persists events before sending them.
+- `session.subscribe` with `after_seq: n` delivers every stored event with `seq > n` in order, then live events,
+  with no gap and no duplicate. The result's `latest_seq` is the last seq that existed at subscribe time.
+- If `n + 1 < earliest_seq` (the store compacted older events), the daemon delivers from `earliest_seq`. The
+  viewer detects the gap by comparing. `output` events are the only ones a store may compact.
+- Reconnecting viewers resume with the last `seq` they processed. Exactly-once processing is the viewer's job:
+  drop any `seq` at or below the last one seen.
+- Backpressure: if a connection's outbound queue exceeds 4 MiB, the daemon stops sending `output` events to it.
+  Other events are never dropped. The daemon resumes `output` when the queue falls below 1 MiB and then sends one
+  `session.lagged` push per affected session with `skipped_from_seq` (the first `output` seq it skipped) and
+  `resume_from_seq` (the first seq it sends again). Fetch the gap with `session.events`. If the queue still
+  exceeds 16 MiB the daemon closes the connection with `daemon.slow_consumer`; the viewer resubscribes from its
+  last seq.
+
+### 3.6 Shapes
+
+```ts
+type Status = "starting" | "running" | "waiting_input" | "waiting_approval" | "exited" | "failed" | "stopped";
+
+interface SessionInfo {
+  id: string;                 // ses_...
+  runner: string;             // "command" | "claude-code" | "codex" | "gemini-cli" | custom
+  name?: string;
+  cwd: string;
+  status: Status;
+  created_at: string;
+  ended_at?: string;
+  exit_code?: number | null;
+  signal?: string | null;
+  last_seq: number;
+  agent_session_id?: string;  // the agent's own id (Claude session id, Codex thread id), for resume
+  pending_approvals: { approval_id: string; action: Action; expires_at: string }[];
+  error?: ErrorShape;         // why the session failed, e.g. daemon.interrupted_by_restart
+  attributes?: Record<string, unknown>;
+}
+
+interface Action { tool_name: string; args: Record<string, unknown>; call_id?: string }
+interface ErrorShape { code: string; message: string; details?: Record<string, unknown> }
+
+interface RunnerInfo {
+  name: string;
+  available: boolean;         // binary or SDK found
+  reason?: string;            // why not available
+  capabilities: { terminal: boolean; approvals: boolean; structured_events: boolean; resume: boolean };
+}
+
+interface PeerInfo { peer_id: string; name?: string; role: "viewer" | "controller"; paired_at: string; last_seen_at?: string }
+```
+
+Terminal states are `exited` (process ended by itself, any exit code), `failed` (could not start, or the runner
+reported an error), and `stopped` (ended by `session.stop` or daemon shutdown).
+
+### 3.7 Events
+
+Every event has `type`. Message, tool and model events use the field names of Viewport trajectory v1 events, so a
+session's events convert to a trajectory without renaming.
+
+| `type` | Fields | Notes |
+|---|---|---|
+| `status` | `status`, `previous` | Every status change |
+| `output` | `stream: "pty" \| "stdout" \| "stderr"`, `data` (UTF-8 text) or `data_b64` | Raw process output. `pty` for terminal sessions |
+| `message` | `message_id`, `role: "user" \| "assistant" \| "system"`, `content` (string), `partial?: true` | Agent text. `partial` chunks are deltas. A final message with the same `message_id` carries the full content and supersedes its partials |
+| `tool_call` | `call_id`, `tool_name`, `args`, `status: "started" \| "completed" \| "failed"`, `result?`, `error?: { type, message }` | One event per status change, same `call_id` |
+| `model_call` | `model?`, `usage: { input_tokens, output_tokens, cache_read_tokens?, cache_write_tokens?, cost_usd? }` | Emitted when the agent reports usage |
+| `approval_requested` | `approval_id`, `action: { tool_name, args, call_id? }`, `reason?`, `expires_at` | Status becomes `waiting_approval` |
+| `approval_resolved` | `approval_id`, `decision: "allow" \| "deny"`, `resolved_by`, `reason?` | `resolved_by`: `peer:<peer_id>`, `local`, `handler`, `timeout`, `session_ended` |
+| `exit` | `exit_code: number \| null`, `signal: string \| null` | Last event before the terminal `status` |
+| `error` | `error: { code, message, details? }` | Runner errors. The session may continue |
+
+### 3.8 Approvals
+
+The approvals hook is how a human (or a policy engine such as Viewport HITL) decides on an agent's tool call.
+
+1. A runner that supports approvals (Claude Code through the Agent SDK `canUseTool`, Codex approval requests)
+   asks the supervisor.
+2. If the supervisor has an in-process approval handler, it runs first. A handler returns `allow`, `deny` or
+   `ask` (or `{ effect, reason?, updated_input? }`). `ask` means "ask the humans".
+3. Otherwise the daemon emits `approval_requested`, and any `controller` may answer with `approval.respond`.
+4. The first answer wins (compare and set). Later answers get `daemon.approval_already_resolved` with the winning
+   decision in `error.details`.
+5. No answer by `expires_at` (default 5 minutes) denies it: `resolved_by: "timeout"`. Fail closed. A session
+   that ends first resolves its open approvals as `deny` with `resolved_by: "session_ended"`.
+6. `updated_input` replaces the tool input when the runner supports it (Claude Code does). Runners that do not
+   reject it with `daemon.updated_input_unsupported` and the approval stays open.
+
+## 4. L2: channel
+
+### 4.1 Frames
+
+Every channel message is a byte string with a one-byte tag. On a direct WebSocket each channel message is one
+binary WebSocket message. Through a relay, each is the payload of one L1 `data` frame.
+
+| Tag | Name | Direction | Body |
+|---|---|---|---|
+| `0x01` | `preamble` | viewer to daemon, first message | UTF-8 JSON `{ "v": 1, "mode": "session" }` or `{ "v": 1, "mode": "pair", "offer_id": "off_..." }` |
+| `0x02` | `handshake` | both | A Noise handshake message |
+| `0x03` | `transport` | both | A Noise transport message whose plaintext is one L3 JSON message |
+| `0x04` | `reject` | daemon to viewer, before the handshake completes | UTF-8 JSON `{ "code", "message" }`, then the channel closes |
+
+Any other tag, a frame out of order, or a failed decryption closes the channel.
+
+### 4.2 Noise
+
+- Suite: `Noise_IK_25519_AESGCM_SHA256` for `session` mode, `Noise_IKpsk1_25519_AESGCM_SHA256` for `pair`
+  mode, exactly as specified in the Noise Protocol Framework revision 34. Standard names, standard test vectors.
+  Every primitive is in WebCrypto (X25519, AES-256-GCM, SHA-256, HMAC), so browsers need no crypto library.
+- The viewer is the initiator and must already know the daemon's static public key (from pairing). The daemon is
+  the responder.
+- Prologue: the exact bytes of the `preamble` frame body. A relay that alters the preamble breaks the handshake.
+- Through a relay, the viewer waits for `relay.hub_online` (6.2) before sending the preamble. When the daemon
+  drops, the channel is dead: the viewer re-handshakes after the next `hub_online`.
+- Browsers: every primitive must be native. Viewers feature-detect X25519 in `crypto.subtle` and fail with
+  `daemon.crypto_unsupported` when it is missing. Minimums: Chrome 133+, Safari 17+, Firefox 130+.
+- Handshake message 1 payload (viewer): UTF-8 JSON `{ "client": { "name", "version" } }`.
+  Message 2 payload (daemon): `{ "daemon": { "id", "name", "version" }, "role", "peer_id" }`.
+- After `Split()`, each direction has its own key and its own 64-bit counter nonce. No random nonces.
+- A channel sends at most 2^32 transport messages per direction; then either side closes it and the viewer
+  reconnects (a fresh handshake). Keys live only in memory.
+
+### 4.3 Session mode
+
+After message 1 the daemon knows the viewer's static key. If its fingerprint is not in the peer list, the daemon
+sends `reject` with `daemon.peer_unknown` and closes; revoked peers get the same. Otherwise it answers with message
+2 and the channel carries L3 with the peer's role.
+
+### 4.4 Pair mode
+
+See section 5.3.
+
+## 5. Pairing
+
+No accounts and no hosted service. Identities are keys. The daemon is the root of trust for its own sessions.
+
+### 5.1 Identities
+
+- Daemon: an X25519 static key pair in `~/.viewport/daemon/identity.json` (0600, atomic write).
+  `daemon_id` = `vpd_` + the first 26 characters of the lowercase base32 (RFC 4648, no padding) of
+  SHA-256(public key), where the public key is the raw 32-byte X25519 public key. 130 bits. The relay hub id is
+  this `daemon_id`, derived from `k`.
+- Viewer: an X25519 static key pair per device, generated and kept by the viewer (Console stores it in
+  IndexedDB as a non-extractable key where the platform allows). `peer_id` = `vpp_` + the same encoding of its
+  public key.
+
+### 5.2 Offers and links
+
+`viewport-daemon pair` (or `pair.offer` over the local socket) creates a single-use offer:
+
+- `offer_id` (`off_<ulid>`), a 32-byte random `secret`, the role, an expiry (default 10 minutes), and the
+  targets the daemon can be reached on.
+- The link carries everything a viewer needs, in the URL fragment so it never reaches a server log:
+
+```
+https://<console>/pair#v=1&k=<daemon_public_key_b64>&o=<offer_id>&s=<secret_b64>&r=<relay_ws_url>&t=<viewer_relay_token>&d=<direct_ws_url>&n=<daemon_name>
+viewport://pair#v=1&k=...&o=...&s=...&r=...&t=...&d=...&n=...
+```
+
+  `k` is the raw 32-byte X25519 public key, base64url. `s` is 32 bytes, base64url. Values are
+  percent-encoded (`encodeURIComponent`). `r` and `d` are optional, but at least one is present. `t` is the relay
+  token a viewer presents to the relay, present when `r` is (unless the relay is open); it is an operator credential
+  and grants no access to the daemon. The console base URL comes from config
+  (`console_url`, default `http://127.0.0.1:7071`); `viewport://` is for native apps. The CLI prints the link and
+  a QR code of it.
+- Before printing, the CLI probes every target (relay reachable and hub admitted, direct URL answering) with a 3
+  second budget and prints only reachable ones. If none is reachable, no offer is created and the command fails
+  with `daemon.pair_target_unreachable`.
+- Offers expire, are single use, and lock after 5 failed attempts.
+
+### 5.3 Pair handshake
+
+1. The viewer opens a channel (direct or relay) and sends `preamble` `{ "v": 1, "mode": "pair", "offer_id" }`.
+2. Both sides derive `psk = HKDF-SHA256(ikm = secret, salt = "viewport.daemon/v1 pair", info = offer_id, 32 bytes)`.
+3. The viewer runs `Noise_IKpsk1` with the daemon key `k` from the link. Message 1 is encrypted under a key that
+   mixes the psk, so only a holder of the secret can produce it, and it carries the viewer's static key and
+   `{ "client": { "name", "version" }, "name": "<peer display name>" }`.
+4. The daemon looks up the offer. Unknown, expired, used or locked offers get `reject` (`daemon.pair_offer_invalid`).
+   A message 1 that fails to decrypt counts as a failed attempt. On success the daemon marks the offer used with a
+   compare and set (so two racing redeems cannot both win), stores the peer `{ peer_id, public_key, name, role }`,
+   and sends message 2 with `{ daemon, role, peer_id }`.
+5. The channel is now an authenticated channel in that role, exactly as in session mode. Next time the viewer
+   connects in `session` mode with the same key.
+
+Why this is safe against a malicious relay: the viewer got the daemon's public key out of band (the link), so the
+relay cannot impersonate the daemon; and the relay never learns the secret, so it cannot pair itself. Optional
+confirmation: both sides can show a 6 digit code derived from the final handshake hash `h`:
+`uint32_be(HKDF-SHA256(ikm = h, salt = empty, info = "viewport.daemon/v1 sas", L = 4)) mod 10^6`, zero-padded to 6
+digits. `viewport-daemon pair --confirm` asks the operator to compare before the peer is stored.
+
+Short typed codes (PAKE) are planned and not part of v1.
+
+### 5.4 Revocation
+
+`viewport-daemon peers revoke <peer_id>` removes the peer and closes its open channels. There are no tokens to
+expire because every connection is authenticated by the peer's key on each handshake.
+
+## 6. L1: relay
+
+### 6.1 Daemon side
+
+The daemon connects outbound to `wss://<relay>/v1/daemon` with `Authorization: Bearer <relay_token>` (or the
+`Sec-WebSocket-Protocol` value `viewport.relay.v1, auth.<token>` for clients that cannot set headers). Tokens are
+RFC 7230 `token` characters, so they fit in that header. The relay echoes only `viewport.relay.v1`, never the
+`auth.` entry.
+
+Text frames are relay control, binary frames are data.
+
+```
+relay  -> daemon  {"type":"challenge","relay_key_b64":"<X25519 ephemeral public key>","nonce_b64":"<32 bytes>"}
+daemon -> relay   {"type":"register","daemon_key_b64":"<daemon static public key>","proof_b64":"<32 bytes>","name":"<optional>"}
+relay  -> daemon  {"type":"registered","hub":"<daemon_id>","relay":{"name","version"}}
+```
+
+`proof = HMAC-SHA256(key = X25519(daemon_static, relay_ephemeral), msg = "viewport.relay/v1 register" || nonce || daemon_key)`.
+The relay computes the same DH with its ephemeral private key. This proves the daemon holds the private key for
+`daemon_id`, so nobody else can take its hub. A second registration for a live hub replaces the first only if
+it proves the same key (a daemon restart); the old socket is closed with `relay.hub_replaced`.
+
+Data frames on the daemon socket: `op (1 byte) || conn (4 bytes, big endian) || body`.
+
+| `op` | Name | Direction | Body |
+|---|---|---|---|
+| `0x10` | `open` | relay to daemon | UTF-8 JSON `{ "ip_hash": "<hex>" }`, a salted hash for rate limiting and logs |
+| `0x11` | `data` | both | One L2 channel message |
+| `0x12` | `close` | both | 2-byte close code, then optional UTF-8 reason |
+
+`conn` is chosen by the relay, unique per daemon socket, never reused while the socket lives.
+
+### 6.2 Viewer side
+
+The viewer connects to `wss://<relay>/v1/viewer?hub=<daemon_id>` with the relay token as above (browsers use the
+`Sec-WebSocket-Protocol` form). Each binary WebSocket message is one L2 channel message, both ways. Text frames
+from the relay are status:
+
+```
+{"type":"status","code":"relay.hub_offline"}      the daemon is not connected; the socket stays open and the relay sends
+{"type":"status","code":"relay.hub_online"}       when it connects. Channel messages sent while offline are dropped.
+{"type":"status","code":"relay.rate_limited","retry_after_ms":30000}   sent before closing with 4008
+```
+
+A viewer sends its `preamble` only after `relay.hub_online`. A `relay.hub_offline` after that means the channel
+is dead; the viewer starts a fresh handshake after the next `relay.hub_online`.
+
+### 6.3 Auth and limits
+
+- Relay tokens are operator credentials: they decide who may use the relay at all. They never grant access to a
+  daemon. A relay may hold separate token lists for daemons and viewers.
+- Defaults: 1 MiB per WebSocket message, 4 MiB buffered per connection (then close `relay.slow_consumer`),
+  64 viewers per hub, 2000 connections total, 50 per IP, 120 upgrades per minute per IP, ping every 30 s.
+- The relay does not inspect `data` bodies beyond length.
+
+### 6.4 Close codes
+
+| Code | Meaning |
+|---|---|
+| 1000 | Normal |
+| 1001 | Relay or daemon shutting down |
+| 1009 | Message too large |
+| 4001 | `relay.unauthorized` (bad or missing token) |
+| 4003 | `relay.forbidden` (token not valid for this role or hub) |
+| 4004 | `relay.hub_unknown` (viewer named a hub id that is not well formed) |
+| 4008 | `relay.rate_limited` |
+| 4009 | `relay.hub_replaced` |
+| 4010 | `relay.register_failed` (bad proof) |
+| 4013 | `relay.slow_consumer` |
+| 4100 | `channel.closed` by the daemon (reason text carries the `daemon.*` code) |
+
+HTTP: `GET /health` returns `{ "ok": true }`. `GET /metrics` (Prometheus) requires the admin token.
+
+## 7. Security properties
+
+- End to end: the relay sees hub ids, connection counts, sizes and timing. It never sees L3.
+- Authentication: every viewer connection proves a paired key; the daemon proves its key in every handshake and
+  at relay registration.
+- Forward secrecy: ephemeral keys per channel (Noise `e`). Compromise of a static key does not reveal past
+  channels.
+- The local socket listens on loopback only, requires the token, and rejects any request with an `Origin` header
+  (browsers must use the Direct path).
+- Child processes get a scrubbed environment (no `VIEWPORT_*` secrets, no relay token).
+- What is out of scope for v1: hiding metadata from the relay, multi-relay routing, short code pairing.
+
+## 8. Error codes
+
+`daemon.forbidden`, `daemon.invalid_request`, `daemon.session_not_found`, `daemon.runner_not_found`,
+`daemon.runner_unavailable`, `daemon.session_ended`, `daemon.approval_not_found`,
+`daemon.approval_already_resolved`, `daemon.updated_input_unsupported`, `daemon.peer_unknown`,
+`daemon.pair_offer_invalid`, `daemon.pair_target_unreachable`, `daemon.slow_consumer`, `daemon.shutting_down`,
+`daemon.idempotency_conflict`, `daemon.capacity`, `daemon.interrupted_by_restart`, `daemon.crypto_unsupported`,
+`channel.message_too_large`, `channel.protocol_error`, and the relay codes in 6.4.
+
+## 9. Versioning
+
+`viewport.daemon/v1` changes only additively: new optional fields, new event types, new request types. A daemon
+answers an unknown request type with `daemon.invalid_request` and keeps the connection. A breaking change is
+`v2`, negotiated in `hello` (`protocols`) and the preamble `v`.
