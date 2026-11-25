@@ -1,232 +1,89 @@
-import crypto from 'node:crypto';
-import type { IncomingMessage } from 'node:http';
-import net from 'node:net';
+import { createHash, timingSafeEqual } from "node:crypto";
+import net from "node:net";
+import { RelayError } from "./errors.js";
 
-export function extractIpAddress(req: IncomingMessage): string {
-  return extractIpAddressWithTrustedProxies(req, []);
+/** `::ffff:1.2.3.4` becomes `1.2.3.4`. */
+export function normalizeIp(value: string): string {
+  const trimmed = value.trim();
+  return trimmed.toLowerCase().startsWith("::ffff:") && net.isIPv4(trimmed.slice(7)) ? trimmed.slice(7) : trimmed;
 }
 
-export function extractIpAddressWithTrustedProxies(
-  req: IncomingMessage,
-  trustedProxies: string[],
-): string {
-  const remote = normalizeIp(req.socket.remoteAddress || 'unknown');
-  const isTrustedProxy = isTrustedProxyAddress(remote, trustedProxies);
-  const forwarded = req.headers['x-forwarded-for'];
-  if (isTrustedProxy && typeof forwarded === 'string' && forwarded.trim()) {
-    return normalizeIp(forwarded.split(',')[0]?.trim() || 'unknown');
-  }
-  return remote;
+export function isLoopbackIp(ip: string): boolean {
+  const n = normalizeIp(ip);
+  if (net.isIPv4(n)) return n.startsWith("127.");
+  return n === "::1";
 }
 
-export function isAdminAuthorized(
-  req: IncomingMessage,
-  adminTokenHash: string | undefined,
-  enabled: boolean,
-): boolean {
-  if (!enabled) return false;
-  if (!adminTokenHash) return false;
-  const headerToken = extractAdminToken(req);
-  if (!headerToken) return false;
-  const providedHash = hashToken(headerToken);
-  return secureCompare(providedHash, adminTokenHash);
+export function isLoopbackHost(host: string): boolean {
+  const h = host.replace(/^\[|\]$/g, "").toLowerCase();
+  return h === "localhost" || isLoopbackIp(h);
 }
 
-function extractAdminToken(req: IncomingMessage): string | null {
-  const auth = req.headers.authorization;
-  if (typeof auth === 'string') {
-    const m = auth.match(/^Bearer\s+(.+)$/i);
-    if (m?.[1]) return m[1].trim();
-  }
-  const xToken = req.headers['x-relay-admin-token'];
-  if (typeof xToken === 'string' && xToken.trim()) {
-    return xToken.trim();
-  }
-  return null;
-}
-
-function secureCompare(aRaw: string, bRaw: string): boolean {
-  const a = Buffer.from(aRaw, 'utf8');
-  const b = Buffer.from(bRaw, 'utf8');
-  const compareLength = Math.max(a.length, b.length, 1);
-  const paddedA = Buffer.alloc(compareLength);
-  const paddedB = Buffer.alloc(compareLength);
-  a.copy(paddedA);
-  b.copy(paddedB);
-  const equal = crypto.timingSafeEqual(paddedA, paddedB);
-  return equal && a.length === b.length;
-}
-
-function hashToken(raw: string): string {
-  return crypto.createHash('sha256').update(raw, 'utf8').digest('hex');
-}
-
-function normalizeIp(value: string): string {
-  if (value.startsWith('::ffff:')) {
-    return value.slice(7);
-  }
-  return value;
-}
-
-function isTrustedProxyAddress(remoteAddress: string, trustedProxies: string[]): boolean {
-  const normalizedRemote = normalizeIp(remoteAddress);
-  const family = net.isIP(normalizedRemote);
-  if (family === 0) return false;
-
-  const matcher = buildTrustedProxyMatcher(trustedProxies);
-  return matcher.check(normalizedRemote, family === 4 ? 'ipv4' : 'ipv6');
-}
-
-function buildTrustedProxyMatcher(trustedProxies: string[]): net.BlockList {
-  const matcher = new net.BlockList();
-  for (const rawEntry of trustedProxies) {
-    const entry = normalizeIp(rawEntry.trim());
-    if (!entry) continue;
-    const slashIndex = entry.indexOf('/');
-    if (slashIndex === -1) {
-      const family = net.isIP(entry);
-      if (family === 0) continue;
-      matcher.addAddress(entry, family === 4 ? 'ipv4' : 'ipv6');
+/** A matcher for trusted proxy addresses and CIDRs. Invalid entries are a config error, never skipped. */
+export function trustedProxyMatcher(entries: readonly string[]): (ip: string) => boolean {
+  const list = new net.BlockList();
+  for (const raw of entries) {
+    const entry = raw.trim();
+    const [addr = "", prefix] = entry.split("/");
+    const ip = normalizeIp(addr);
+    const family = net.isIP(ip);
+    if (family === 0) {
+      throw new RelayError("relay.invalid_config", `Trusted proxy "${raw}" is not an IP address or CIDR.`);
+    }
+    const type = family === 4 ? "ipv4" : "ipv6";
+    if (prefix === undefined) {
+      list.addAddress(ip, type);
       continue;
     }
-
-    const ipPart = normalizeIp(entry.slice(0, slashIndex));
-    const prefixPart = entry.slice(slashIndex + 1);
-    const family = net.isIP(ipPart);
-    const prefix = Number(prefixPart);
-    if (!Number.isInteger(prefix) || family === 0) continue;
-    const maxPrefix = family === 4 ? 32 : 128;
-    if (prefix < 0 || prefix > maxPrefix) continue;
-    matcher.addSubnet(ipPart, prefix, family === 4 ? 'ipv4' : 'ipv6');
+    const bits = Number(prefix);
+    if (!/^\d+$/.test(prefix) || bits > (family === 4 ? 32 : 128)) {
+      throw new RelayError("relay.invalid_config", `Trusted proxy "${raw}" has an invalid prefix length.`);
+    }
+    list.addSubnet(ip, bits, type);
   }
-  return matcher;
+  return (ip: string) => {
+    const n = normalizeIp(ip);
+    const family = net.isIP(n);
+    return family !== 0 && list.check(n, family === 4 ? "ipv4" : "ipv6");
+  };
 }
 
-interface Bucket {
-  count: number;
-  windowStartMs: number;
+/**
+ * The client IP. `X-Forwarded-For` is honoured only when the socket peer is a trusted proxy, and then walked from
+ * the right: the first hop that is not itself a trusted proxy is the client. Taking the leftmost entry (as 0.1 did)
+ * would let a client pick its own IP, and with it its rate limit bucket.
+ */
+export function resolveClientIp(
+  remoteAddress: string | undefined,
+  forwardedFor: string | string[] | undefined,
+  isTrusted: (ip: string) => boolean,
+): string {
+  const remote = normalizeIp(remoteAddress ?? "unknown");
+  if (!isTrusted(remote) || forwardedFor === undefined) return remote;
+  const hops = (Array.isArray(forwardedFor) ? forwardedFor.join(",") : forwardedFor)
+    .split(",")
+    .map((hop) => normalizeIp(hop))
+    .filter((hop) => hop.length > 0);
+  for (let i = hops.length - 1; i >= 0; i--) {
+    const hop = hops[i]!;
+    if (net.isIP(hop) === 0) return remote;
+    if (!isTrusted(hop)) return hop;
+  }
+  return hops[0] ?? remote;
 }
 
-export class FixedWindowRateLimiter {
-  private readonly buckets = new Map<string, Bucket>();
+export const sha256 = (value: string): Buffer => createHash("sha256").update(value, "utf8").digest();
 
-  constructor(
-    private readonly maxPerWindow: number,
-    private readonly windowMs: number,
-    private readonly maxBuckets = Number.POSITIVE_INFINITY,
-  ) {}
-
-  private touchEntry(key: string, bucket: Bucket): void {
-    this.buckets.delete(key);
-    this.buckets.set(key, bucket);
-  }
-
-  private enforceMaxBuckets(): void {
-    while (this.buckets.size > this.maxBuckets) {
-      const oldest = this.buckets.keys().next();
-      if (oldest.done) break;
-      this.buckets.delete(oldest.value);
-    }
-  }
-
-  allow(key: string, now = Date.now()): boolean {
-    const current = this.buckets.get(key);
-    if (!current) {
-      const created = { count: 1, windowStartMs: now };
-      this.touchEntry(key, created);
-      this.enforceMaxBuckets();
-      return true;
-    }
-    if (now - current.windowStartMs >= this.windowMs) {
-      current.count = 1;
-      current.windowStartMs = now;
-      this.touchEntry(key, current);
-      return true;
-    }
-    if (current.count >= this.maxPerWindow) {
-      this.touchEntry(key, current);
-      return false;
-    }
-    current.count += 1;
-    this.touchEntry(key, current);
-    return true;
-  }
-
-  sweepStale(now = Date.now()): void {
-    for (const [key, bucket] of this.buckets.entries()) {
-      if (now - bucket.windowStartMs >= this.windowMs * 2) {
-        this.buckets.delete(key);
-      }
-    }
-    this.enforceMaxBuckets();
-  }
+/**
+ * True when `value` matches any of `digests` (SHA-256 of the secrets). Comparing fixed-length digests with
+ * `timingSafeEqual` and visiting every entry keeps the time independent of the secret and of which entry matched.
+ */
+export function matchesDigest(value: string, digests: readonly Buffer[]): boolean {
+  const candidate = sha256(value);
+  let found = false;
+  for (const digest of digests) found = timingSafeEqual(candidate, digest) || found;
+  return found;
 }
 
-interface TokenBucket {
-  tokens: number;
-  lastRefillMs: number;
-}
-
-export class TokenBucketRateLimiter {
-  private readonly buckets = new Map<string, TokenBucket>();
-  private readonly refillPerMs: number;
-
-  constructor(
-    private readonly capacity: number,
-    private readonly refillWindowMs: number,
-    private readonly maxBuckets = Number.POSITIVE_INFINITY,
-  ) {
-    this.refillPerMs = capacity / refillWindowMs;
-  }
-
-  private refill(bucket: TokenBucket, now: number): void {
-    if (now <= bucket.lastRefillMs) return;
-    const elapsed = now - bucket.lastRefillMs;
-    bucket.tokens = Math.min(this.capacity, bucket.tokens + elapsed * this.refillPerMs);
-    bucket.lastRefillMs = now;
-  }
-
-  private touchEntry(key: string, bucket: TokenBucket): void {
-    this.buckets.delete(key);
-    this.buckets.set(key, bucket);
-  }
-
-  private enforceMaxBuckets(): void {
-    while (this.buckets.size > this.maxBuckets) {
-      const oldest = this.buckets.keys().next();
-      if (oldest.done) break;
-      this.buckets.delete(oldest.value);
-    }
-  }
-
-  allow(key: string, now = Date.now()): boolean {
-    const existing = this.buckets.get(key);
-    if (!existing) {
-      const created: TokenBucket = {
-        tokens: this.capacity - 1,
-        lastRefillMs: now,
-      };
-      this.touchEntry(key, created);
-      this.enforceMaxBuckets();
-      return true;
-    }
-    this.refill(existing, now);
-    if (existing.tokens < 1) {
-      this.touchEntry(key, existing);
-      return false;
-    }
-    existing.tokens -= 1;
-    this.touchEntry(key, existing);
-    return true;
-  }
-
-  sweepStale(now = Date.now()): void {
-    const staleAfterMs = this.refillWindowMs * 2;
-    for (const [key, bucket] of this.buckets.entries()) {
-      if (now - bucket.lastRefillMs >= staleAfterMs) {
-        this.buckets.delete(key);
-      }
-    }
-    this.enforceMaxBuckets();
-  }
-}
+/** RFC 7230 `token` characters (tchar), so a token fits in `Sec-WebSocket-Protocol` (wire 6.1). */
+export const isTokenChars = (value: string): boolean => /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(value);

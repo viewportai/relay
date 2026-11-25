@@ -1,0 +1,600 @@
+import { createHmac, randomBytes } from "node:crypto";
+import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createServer as createHttpsServer } from "node:https";
+import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
+import { type RawData, type WebSocket, WebSocketServer } from "ws";
+import { type Admission, isOpenAdmission, type Role, tokenAdmission } from "./admission.js";
+import { CLOSE, CLOSE_REASON, RelayError } from "./errors.js";
+import {
+  clipReason,
+  decodeCloseBody,
+  decodeFrame,
+  encodeCloseBody,
+  encodeFrame,
+  FRAME_HEADER_BYTES,
+  MAX_CONN,
+  OP,
+} from "./frames.js";
+import { createHttpHandler } from "./http.js";
+import { FixedWindowRateLimiter, type RelayLimits, resolveLimits } from "./limits.js";
+import { type Challenge, createChallenge, relayOrigin, verifyRegister } from "./register.js";
+import { isLoopbackHost, sha256, trustedProxyMatcher } from "./security.js";
+import { handleUpgrade, SUBPROTOCOL } from "./upgrade.js";
+import { RELAY_VERSION } from "./version.js";
+
+export interface Logger {
+  debug(message: string, fields?: Record<string, unknown>): void;
+  info(message: string, fields?: Record<string, unknown>): void;
+  warn(message: string, fields?: Record<string, unknown>): void;
+  error(message: string, fields?: Record<string, unknown>): void;
+}
+
+export interface Clock {
+  now(): number;
+}
+
+export interface RelayOptions {
+  /** Who may use the relay. Default: `tokenAdmission()`, reading `VIEWPORT_RELAY_TOKEN`. */
+  admission?: Admission;
+  limits?: Partial<RelayLimits>;
+  /** Peers whose `X-Forwarded-For` is honoured (IPs or CIDRs). */
+  trustedProxies?: readonly string[];
+  /** Enables `GET /metrics` with `Authorization: Bearer <adminToken>`. */
+  adminToken?: string;
+  /**
+   * The URL daemons dial, e.g. `wss://relay.example`. Its origin binds every registration proof (wire 6.1).
+   * Optional only on loopback, where it defaults to the listen address.
+   */
+  publicUrl?: string;
+  /** Reported to daemons in `registered`. */
+  name?: string;
+  logger?: Logger;
+  clock?: Clock;
+}
+
+export interface ListenOptions {
+  port?: number;
+  host?: string;
+  tls?: { cert: string | Buffer; key: string | Buffer };
+}
+
+export interface RelayStats {
+  /** Hubs with a registered daemon. */
+  hubs: number;
+  daemons: number;
+  /** Daemon sockets still answering the challenge. */
+  pendingDaemons: number;
+  viewers: number;
+  connections: number;
+}
+
+export interface Relay {
+  /** Listen on `host:port` (default `127.0.0.1:7072`). `url` is the local address; `origin` binds registrations. */
+  listen(options?: ListenOptions): Promise<{ url: string; port: number; origin: string }>;
+  /** Attach to your own HTTP server's `upgrade` event. Needs `publicUrl` for daemons. */
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
+  /** `/health`, `/metrics`, 404: attach to your own server's `request` event. */
+  handleRequest(req: IncomingMessage, res: ServerResponse): void;
+  /** The origin registrations are bound to, once known. */
+  readonly origin: string | undefined;
+  stats(): RelayStats;
+  close(): Promise<void>;
+}
+
+interface Session {
+  ws: WebSocket;
+  ip: string;
+  alive: boolean;
+  /** Set when the relay decided to close this socket; the close event then does nothing more. */
+  done: boolean;
+}
+
+interface ViewerSession extends Session {
+  kind: "viewer";
+  hub: Hub;
+  ipHash: string;
+  /** The conn id on the hub's current daemon socket, while online. */
+  conn: number | undefined;
+}
+
+interface DaemonSession extends Session {
+  kind: "daemon";
+  challenge: Challenge | undefined;
+  timer: NodeJS.Timeout | undefined;
+  hub: Hub | undefined;
+  name: string | undefined;
+  nextConn: number;
+  conns: Map<number, ViewerSession>;
+}
+
+interface Hub {
+  id: string;
+  daemon: DaemonSession | undefined;
+  viewers: Set<ViewerSession>;
+}
+
+const silent: Logger = { debug() {}, info() {}, warn() {}, error() {} };
+const status = (code: string) => JSON.stringify({ type: "status", code });
+const toBuffer = (data: RawData): Buffer =>
+  Buffer.isBuffer(data) ? data : Array.isArray(data) ? Buffer.concat(data) : Buffer.from(data);
+
+/** Create a relay (DESIGN 3). Nothing listens until `listen()`. */
+export function createRelay(options: RelayOptions = {}): Relay {
+  return new RelayServer(options);
+}
+
+class RelayServer implements Relay {
+  private readonly limits: RelayLimits;
+  private readonly admission: Admission;
+  private readonly logger: Logger;
+  private readonly clock: Clock;
+  private readonly isTrustedProxy: (ip: string) => boolean;
+  private readonly limiter: FixedWindowRateLimiter;
+  private readonly wss: Record<Role, WebSocketServer>;
+  private readonly hubs = new Map<string, Hub>();
+  private readonly sessions = new Set<DaemonSession | ViewerSession>();
+  private readonly perIp = new Map<string, number>();
+  private readonly counters = new Map<string, number>();
+  private readonly ipSalt = randomBytes(32);
+  private readonly requestHandler: (req: IncomingMessage, res: ServerResponse) => void;
+  private readonly name: string;
+  private publicOrigin: string | undefined;
+  private server: Server | undefined;
+  private pingTimer: NodeJS.Timeout | undefined;
+  private closed = false;
+
+  constructor(options: RelayOptions) {
+    this.limits = resolveLimits(options.limits);
+    this.admission = options.admission ?? tokenAdmission();
+    this.logger = options.logger ?? silent;
+    this.clock = options.clock ?? { now: () => Date.now() };
+    this.name = options.name ?? "viewport-relay";
+    const proxies = options.trustedProxies ?? [];
+    if (isOpenAdmission(this.admission) && proxies.length > 0) {
+      throw new RelayError(
+        "relay.invalid_config",
+        "openAdmission() cannot be combined with trustedProxies: it admits by loopback address only.",
+      );
+    }
+    this.isTrustedProxy = trustedProxyMatcher(proxies);
+    if (options.publicUrl !== undefined) this.publicOrigin = relayOrigin(options.publicUrl);
+    this.limiter = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
+    const common = { noServer: true, perMessageDeflate: false, clientTracking: false } as const;
+    const handleProtocols = (protocols: Set<string>) => (protocols.has(SUBPROTOCOL) ? SUBPROTOCOL : false);
+    this.wss = {
+      // A daemon frame carries a viewer's message plus the 5-byte header.
+      daemon: new WebSocketServer({
+        ...common,
+        handleProtocols,
+        maxPayload: this.limits.maxMessageBytes + FRAME_HEADER_BYTES,
+      }),
+      viewer: new WebSocketServer({ ...common, handleProtocols, maxPayload: this.limits.maxMessageBytes }),
+    };
+    if (options.adminToken !== undefined && options.adminToken.length < 16) {
+      throw new RelayError("relay.invalid_config", "adminToken must be at least 16 characters.");
+    }
+    this.requestHandler = createHttpHandler({
+      adminDigest: options.adminToken === undefined ? undefined : sha256(options.adminToken),
+      renderMetrics: () => this.renderMetrics(),
+    });
+    this.pingTimer = setInterval(() => this.heartbeat(), this.limits.pingIntervalMs);
+    this.pingTimer.unref();
+  }
+
+  get origin(): string | undefined {
+    return this.publicOrigin;
+  }
+
+  async listen(options: ListenOptions = {}): Promise<{ url: string; port: number; origin: string }> {
+    if (this.server) throw new RelayError("relay.invalid_request", "The relay is already listening.");
+    if (this.closed) throw new RelayError("relay.invalid_request", "The relay is closed.");
+    const host = options.host ?? "127.0.0.1";
+    const loopback = isLoopbackHost(host);
+    if (isOpenAdmission(this.admission) && !loopback) {
+      throw new RelayError("relay.invalid_config", `openAdmission() only listens on loopback, not "${host}".`);
+    }
+    if (!this.publicOrigin && !loopback) {
+      throw new RelayError("relay.invalid_config", "Set publicUrl (the URL daemons dial) to listen off loopback.");
+    }
+    const server = options.tls
+      ? createHttpsServer({ cert: options.tls.cert, key: options.tls.key })
+      : createHttpServer();
+    server.on("request", (req, res) => this.handleRequest(req, res));
+    server.on("upgrade", (req, socket, head) => this.handleUpgrade(req, socket, head));
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(options.port ?? 7072, host, () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    this.server = server;
+    const port = (server.address() as AddressInfo).port;
+    const hostPart = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
+    const url = `${options.tls ? "wss" : "ws"}://${hostPart}:${port}`;
+    this.publicOrigin ??= relayOrigin(url);
+    this.logger.info("listening", { url, origin: this.publicOrigin });
+    return { url, port, origin: this.publicOrigin };
+  }
+
+  handleRequest(req: IncomingMessage, res: ServerResponse): void {
+    this.requestHandler(req, res);
+  }
+
+  handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {
+    if (this.closed) {
+      socket.destroy();
+      return;
+    }
+    void handleUpgrade(
+      {
+        limits: this.limits,
+        admission: this.admission,
+        isTrustedProxy: this.isTrustedProxy,
+        limiter: this.limiter,
+        now: () => this.clock.now(),
+        wss: this.wss,
+        originKnown: () => this.publicOrigin !== undefined,
+        connectionCount: () => this.sessions.size,
+        ipCount: (ip) => this.perIp.get(ip) ?? 0,
+        hubViewerCount: (hub) => this.hubs.get(hub)?.viewers.size ?? 0,
+        count: (metric, labels) => this.count(metric, labels),
+        warn: (message, fields) => this.logger.warn(message, fields),
+        accept: (role, ws, context) =>
+          role === "daemon" ? this.acceptDaemon(ws, context.ip) : this.acceptViewer(ws, context.ip, context.hub!),
+      },
+      req,
+      socket,
+      head,
+    ).catch((error: unknown) => {
+      this.logger.error("upgrade_failed", { error: error instanceof Error ? error.message : String(error) });
+      socket.destroy();
+    });
+  }
+
+  stats(): RelayStats {
+    let daemons = 0;
+    let pending = 0;
+    let viewers = 0;
+    for (const s of this.sessions) {
+      if (s.kind === "viewer") viewers++;
+      else if (s.hub) daemons++;
+      else pending++;
+    }
+    let hubs = 0;
+    for (const hub of this.hubs.values()) if (hub.daemon) hubs++;
+    return { hubs, daemons, pendingDaemons: pending, viewers, connections: this.sessions.size };
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    clearInterval(this.pingTimer);
+    for (const s of [...this.sessions]) {
+      this.release(s);
+      s.ws.close(CLOSE.goingAway, "relay shutting down");
+      setTimeout(() => s.ws.terminate(), 1_000).unref();
+    }
+    this.wss.daemon.close();
+    this.wss.viewer.close();
+    const server = this.server;
+    if (server) {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    }
+  }
+
+  // ── sessions ───────────────────────────────────────────────────────────────
+
+  private track(session: DaemonSession | ViewerSession): void {
+    this.sessions.add(session);
+    this.perIp.set(session.ip, (this.perIp.get(session.ip) ?? 0) + 1);
+    session.ws.on("pong", () => {
+      session.alive = true;
+    });
+    session.ws.on("error", (error: Error & { code?: string }) => {
+      if (session.done) return;
+      // ws closes the socket itself on a protocol error; remember the code for the other side.
+      const code = error.code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH" ? CLOSE.messageTooLarge : 1002;
+      if (session.kind === "viewer") this.dropViewer(session, code);
+      else this.dropDaemon(session);
+    });
+  }
+
+  /** Remove from the counts exactly once. */
+  private release(session: DaemonSession | ViewerSession): void {
+    if (!this.sessions.delete(session)) return;
+    const n = (this.perIp.get(session.ip) ?? 1) - 1;
+    if (n <= 0) this.perIp.delete(session.ip);
+    else this.perIp.set(session.ip, n);
+  }
+
+  private closeSocket(session: Session, code: number, reason?: string): void {
+    session.done = true;
+    session.ws.close(code, clipReason(reason ?? CLOSE_REASON[code] ?? ""));
+    // A slow or silent peer may never answer the close; do not hold its slot.
+    setTimeout(() => session.ws.terminate(), 2_000).unref();
+  }
+
+  private heartbeat(): void {
+    for (const s of this.sessions) {
+      if (!s.alive) {
+        s.ws.terminate();
+        continue;
+      }
+      s.alive = false;
+      try {
+        s.ws.ping();
+      } catch {
+        s.ws.terminate();
+      }
+    }
+    this.limiter.sweep(this.clock.now());
+  }
+
+  private hub(id: string): Hub {
+    let hub = this.hubs.get(id);
+    if (!hub) {
+      hub = { id, daemon: undefined, viewers: new Set() };
+      this.hubs.set(id, hub);
+    }
+    return hub;
+  }
+
+  private forgetIfEmpty(hub: Hub): void {
+    if (!hub.daemon && hub.viewers.size === 0 && this.hubs.get(hub.id) === hub) this.hubs.delete(hub.id);
+  }
+
+  /** True when the socket is over its buffer limit; it is then closed with `relay.slow_consumer`. */
+  private overBuffered(session: Session): boolean {
+    return session.ws.bufferedAmount > this.limits.maxBufferedBytes;
+  }
+
+  // ── daemons (wire 6.1) ─────────────────────────────────────────────────────
+
+  private acceptDaemon(ws: WebSocket, ip: string): void {
+    const challenge = createChallenge();
+    const session: DaemonSession = {
+      kind: "daemon",
+      ws,
+      ip,
+      alive: true,
+      done: false,
+      challenge,
+      timer: undefined,
+      hub: undefined,
+      name: undefined,
+      nextConn: 1,
+      conns: new Map(),
+    };
+    this.track(session);
+    session.timer = setTimeout(() => this.failRegister(session, "timeout"), this.limits.registerTimeoutMs);
+    session.timer.unref();
+    ws.on("message", (data, isBinary) => this.onDaemonMessage(session, toBuffer(data), isBinary));
+    ws.on("close", () => {
+      clearTimeout(session.timer);
+      this.dropDaemon(session);
+    });
+    ws.send(challenge.message);
+  }
+
+  private failRegister(session: DaemonSession, reason: string): void {
+    if (session.done) return;
+    this.count("relay_registrations_total", { result: reason });
+    this.logger.warn("register_failed", { ip: session.ip, reason });
+    session.challenge = undefined;
+    this.release(session);
+    this.closeSocket(session, CLOSE.registerFailed);
+  }
+
+  private onDaemonMessage(session: DaemonSession, data: Buffer, isBinary: boolean) {
+    if (session.done) return;
+    if (!session.hub) {
+      // Before registration only one text `register` is acceptable, and the challenge answers one attempt.
+      const challenge = session.challenge;
+      session.challenge = undefined;
+      clearTimeout(session.timer);
+      if (isBinary || !challenge) return this.failRegister(session, "unexpected_frame");
+      let message: unknown;
+      try {
+        message = JSON.parse(data.toString("utf8"));
+      } catch {
+        return this.failRegister(session, "malformed");
+      }
+      const result = verifyRegister(challenge, message, this.publicOrigin!);
+      if (!result.ok) return this.failRegister(session, result.reason);
+      return this.register(session, result.hub, result.name);
+    }
+    // Registered. Text frames are relay control; the daemon sends none after `register`, so ignore them.
+    if (!isBinary) return;
+    const frame = decodeFrame(data);
+    if (!frame) return this.count("relay_dropped_frames_total", { reason: "malformed" });
+    const viewer = session.conns.get(frame.conn);
+    if (frame.op === OP.data) {
+      if (!viewer) return this.count("relay_dropped_frames_total", { reason: "unknown_conn" });
+      this.count("relay_frames_total", { direction: "to_viewer" });
+      this.count("relay_bytes_total", { direction: "to_viewer" }, frame.body.byteLength);
+      viewer.ws.send(frame.body, { binary: true });
+      if (this.overBuffered(viewer)) this.dropViewer(viewer, CLOSE.slowConsumer, true);
+      return;
+    }
+    if (frame.op === OP.close) {
+      if (!viewer) return;
+      const close = decodeCloseBody(frame.body);
+      session.conns.delete(frame.conn);
+      viewer.conn = undefined;
+      // The daemon ended this channel: the viewer sees 4100 with the daemon's reason text (wire 6.4).
+      this.detachViewer(viewer);
+      this.closeSocket(viewer, CLOSE.channelClosed, close?.reason ?? "");
+      return;
+    }
+    this.count("relay_dropped_frames_total", { reason: "bad_op" });
+  }
+
+  private register(session: DaemonSession, hubId: string, name: string | undefined): void {
+    const hub = this.hub(hubId);
+    const previous = hub.daemon;
+    session.hub = hub;
+    session.name = name;
+    if (previous) {
+      // Same key proved again (a daemon restart): the old socket goes, its viewers' channels are dead.
+      this.count("relay_registrations_total", { result: "replaced" });
+      previous.hub = undefined;
+      previous.conns.clear();
+      this.release(previous);
+      this.closeSocket(previous, CLOSE.hubReplaced);
+      for (const viewer of hub.viewers) {
+        viewer.conn = undefined;
+        viewer.ws.send(status("relay.hub_offline"));
+      }
+    } else {
+      this.count("relay_registrations_total", { result: "ok" });
+    }
+    hub.daemon = session;
+    session.ws.send(
+      JSON.stringify({ type: "registered", hub: hubId, relay: { name: this.name, version: RELAY_VERSION } }),
+    );
+    this.logger.info("hub_online", { hub: hubId, ip: session.ip, replaced: previous !== undefined });
+    for (const viewer of hub.viewers) this.openConn(session, viewer);
+  }
+
+  /** Daemon socket gone (closed, errored, slow, replaced). Viewers stay attached and hear `hub_offline`. */
+  private dropDaemon(session: DaemonSession, code?: number): void {
+    const hub = session.hub;
+    session.hub = undefined;
+    session.conns.clear();
+    this.release(session);
+    if (code !== undefined && !session.done) this.closeSocket(session, code);
+    session.done = true;
+    if (!hub || hub.daemon !== session) return;
+    hub.daemon = undefined;
+    this.logger.info("hub_offline", { hub: hub.id });
+    for (const viewer of hub.viewers) {
+      viewer.conn = undefined;
+      viewer.ws.send(status("relay.hub_offline"));
+    }
+    this.forgetIfEmpty(hub);
+  }
+
+  private openConn(daemon: DaemonSession, viewer: ViewerSession): void {
+    if (daemon.nextConn > MAX_CONN) {
+      // Conn ids are never reused on a socket; a socket that ran out reconnects with a fresh space.
+      this.dropDaemon(daemon, CLOSE.goingAway);
+      return;
+    }
+    const conn = daemon.nextConn++;
+    daemon.conns.set(conn, viewer);
+    viewer.conn = conn;
+    daemon.ws.send(encodeFrame(OP.open, conn, Buffer.from(JSON.stringify({ ip_hash: viewer.ipHash }))), {
+      binary: true,
+    });
+    viewer.ws.send(status("relay.hub_online"));
+    if (this.overBuffered(daemon)) this.dropDaemon(daemon, CLOSE.slowConsumer);
+  }
+
+  // ── viewers (wire 6.2) ─────────────────────────────────────────────────────
+
+  private acceptViewer(ws: WebSocket, ip: string, hubId: string): void {
+    const hub = this.hub(hubId);
+    const session: ViewerSession = {
+      kind: "viewer",
+      ws,
+      ip,
+      alive: true,
+      done: false,
+      hub,
+      // Salted per relay process and per hub: a daemon can rate limit by it, but cannot reverse it or
+      // correlate a viewer across hubs (wire 6.1 `open`).
+      ipHash: createHmac("sha256", this.ipSalt).update(hubId).update("\0").update(ip).digest("hex"),
+      conn: undefined,
+    };
+    this.track(session);
+    hub.viewers.add(session);
+    ws.on("message", (data, isBinary) => this.onViewerMessage(session, toBuffer(data), isBinary));
+    ws.on("close", (code) => this.dropViewer(session, code));
+    if (hub.daemon) this.openConn(hub.daemon, session);
+    else ws.send(status("relay.hub_offline"));
+  }
+
+  private onViewerMessage(session: ViewerSession, data: Buffer, isBinary: boolean) {
+    if (session.done) return;
+    // Each binary message is one L2 channel message (wire 6.2). Text from a viewer has no meaning.
+    if (!isBinary) return this.dropViewer(session, CLOSE.unsupportedData, true);
+    const daemon = session.hub.daemon;
+    if (session.conn === undefined || !daemon) return this.count("relay_dropped_frames_total", { reason: "offline" });
+    this.count("relay_frames_total", { direction: "to_daemon" });
+    this.count("relay_bytes_total", { direction: "to_daemon" }, data.byteLength);
+    daemon.ws.send(encodeFrame(OP.data, session.conn, data), { binary: true });
+    if (this.overBuffered(daemon)) this.dropDaemon(daemon, CLOSE.slowConsumer);
+  }
+
+  private detachViewer(viewer: ViewerSession): void {
+    viewer.hub.viewers.delete(viewer);
+    this.release(viewer);
+    this.forgetIfEmpty(viewer.hub);
+  }
+
+  /**
+   * Viewer socket gone or refused. The daemon hears a `close` frame with the code. `closeSocket` is set when the
+   * relay itself ends the socket (slow consumer, text frame); otherwise the socket is already closing.
+   */
+  private dropViewer(viewer: ViewerSession, code: number, closeSocket = false): void {
+    if (viewer.done) return;
+    viewer.done = true;
+    this.detachViewer(viewer);
+    const daemon = viewer.hub.daemon;
+    if (viewer.conn !== undefined && daemon && daemon.conns.get(viewer.conn) === viewer) {
+      daemon.conns.delete(viewer.conn);
+      daemon.ws.send(encodeFrame(OP.close, viewer.conn, encodeCloseBody(closeCodeForDaemon(code))), { binary: true });
+    }
+    viewer.conn = undefined;
+    if (closeSocket) this.closeSocket(viewer, code);
+  }
+
+  // ── metrics ────────────────────────────────────────────────────────────────
+
+  private count(metric: string, labels: Record<string, string> = {}, by = 1): void {
+    const key = `${metric}${labelText(labels)}`;
+    this.counters.set(key, (this.counters.get(key) ?? 0) + by);
+  }
+
+  private renderMetrics(): string {
+    const s = this.stats();
+    const lines = [
+      "# TYPE relay_hubs gauge",
+      `relay_hubs ${s.hubs}`,
+      "# TYPE relay_pending_daemons gauge",
+      `relay_pending_daemons ${s.pendingDaemons}`,
+      "# TYPE relay_viewers gauge",
+      `relay_viewers ${s.viewers}`,
+      "# TYPE relay_connections gauge",
+      `relay_connections ${s.connections}`,
+    ];
+    const typed = new Set<string>();
+    for (const [key, value] of [...this.counters].sort(([a], [b]) => a.localeCompare(b))) {
+      const name = key.split("{")[0]!;
+      if (!typed.has(name)) {
+        typed.add(name);
+        lines.push(`# TYPE ${name} counter`);
+      }
+      lines.push(`${key} ${value}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
+}
+
+/** A viewer close code the daemon can use: a sendable code, or 1001 for an abnormal end. */
+function closeCodeForDaemon(code: number): number {
+  if (code === 1005) return CLOSE.normal;
+  if (code === 1006 || code === 1015 || code < 1000 || code > 4999) return CLOSE.goingAway;
+  return code;
+}
+
+function labelText(labels: Record<string, string>): string {
+  const entries = Object.entries(labels);
+  if (entries.length === 0) return "";
+  return `{${entries.map(([k, v]) => `${k}="${v.replace(/["\\\n]/g, "_")}"`).join(",")}}`;
+}

@@ -1,239 +1,78 @@
-import fs from 'node:fs';
-import http from 'node:http';
-import https from 'node:https';
-import { URL } from 'node:url';
-import { z } from 'zod';
-import type { RelayConfig } from './config.js';
-import { resolveServerTlsRejectUnauthorized } from './config.js';
-import type { AdmissionResult, RelayRole } from './types.js';
+import { RelayError } from "./errors.js";
+import { isLoopbackIp, isTokenChars, matchesDigest, sha256 } from "./security.js";
 
-const tlsFileCache = new Map<string, { mtimeMs: number; content: Buffer }>();
+export type Role = "daemon" | "viewer";
 
-interface ValidationResponseBody {
-  ok?: boolean;
-  reason?: string;
-  error?: string;
-  claims?: Record<string, unknown>;
+export interface AdmissionRequest {
+  role: Role;
+  /** The relay token from `Authorization: Bearer` or `Sec-WebSocket-Protocol: viewport.relay.v1, auth.<token>`. */
+  token: string | undefined;
+  /** Viewer sockets: the requested hub id (well formed). */
+  hub?: string;
+  /** Client IP (trusted proxies applied). */
+  ip: string;
 }
 
-interface ValidationRequestBody {
-  relayToken: string;
-  role: RelayRole;
-  workspaceId: string;
-  runtimeTargetId?: string;
+export type AdmissionResult =
+  | { ok: true; principal?: string }
+  | { ok: false; code: "relay.unauthorized" | "relay.forbidden" };
+
+/** Decides whether a socket may use the relay at all. It never grants access to a daemon (wire 6.3). */
+export type Admission = (request: AdmissionRequest) => Promise<AdmissionResult>;
+
+const OPEN = Symbol.for("viewport.relay.openAdmission");
+export const MIN_TOKEN_CHARS = 16;
+
+export interface TokenAdmissionOptions {
+  /** Admits both roles. Defaults to `VIEWPORT_RELAY_TOKEN` when no option is given. */
+  token?: string;
+  daemons?: readonly string[];
+  viewers?: readonly string[];
 }
 
-const AdmissionClaimsSchema = z
-  .object({
-    clientId: z.string().min(1).max(128).optional(),
-    userId: z.string().min(1).max(128).optional(),
-    installId: z.string().min(1).max(128).optional(),
-    runtimeTargetId: z.string().min(1).max(128).optional(),
-    machineId: z.string().min(1).max(255).optional(),
-    role: z.enum(['workspace-daemon', 'client', 'worker']).optional(),
-    workspaceId: z.string().min(1).max(128).optional(),
-    managedExecutorId: z.string().min(1).max(128).optional(),
-    scope: z.enum(['runtime', 'pairing', 'session-events']).optional(),
-    sessionIds: z.array(z.string().min(1).max(128)).max(64).optional(),
-    sessionChannels: z
-      .array(z.string().max(255).regex(/^agent-session:.+$/))
-      .max(64)
-      .optional(),
-    e2eeProfile: z.enum(['noise-ik', 'noise-ikpsk2']).optional(),
-    policyMode: z.string().min(1).max(128).optional(),
-    daemonPublicKey: z.string().min(1).max(512).nullable().optional(),
-    pairingSecret: z.string().min(1).max(1024).nullable().optional(),
-    relayWsBaseUrl: z.string().min(1).max(512).nullable().optional(),
-    iss: z.string().min(1).max(255).optional(),
-    aud: z.union([z.string().min(1).max(255), z.array(z.string().min(1).max(255))]).optional(),
-    iat: z.number().int().optional(),
-    exp: z.number().int().optional(),
-    nbf: z.number().int().optional(),
-    ver: z.number().int().optional(),
-    jti: z.string().min(1).max(255).optional(),
-    daemonIssueGeneration: z.number().int().nonnegative().optional(),
-  })
-  .strict();
-
-interface TlsOptions {
-  rejectUnauthorized: boolean;
-  ca?: Buffer;
-  cert?: Buffer;
-  key?: Buffer;
-  passphrase?: string;
-}
-
-function readTlsFileCached(filePath: string): Buffer {
-  const stat = fs.statSync(filePath);
-  const cached = tlsFileCache.get(filePath);
-  if (cached && cached.mtimeMs === stat.mtimeMs) {
-    return cached.content;
+function checkToken(token: string, where: string): void {
+  if (!isTokenChars(token)) {
+    throw new RelayError("relay.invalid_config", `${where}: tokens must be RFC 7230 token characters.`);
   }
-  const content = fs.readFileSync(filePath);
-  tlsFileCache.set(filePath, { mtimeMs: stat.mtimeMs, content });
-  return content;
-}
-
-function postJson(
-  url: URL,
-  body: ValidationRequestBody,
-  headers: Record<string, string>,
-  tls: TlsOptions,
-  timeoutMs: number,
-  maxResponseBytes: number,
-): Promise<{ status: number; json: ValidationResponseBody | null }> {
-  return new Promise((resolve, reject) => {
-    const payload = JSON.stringify(body);
-    const isHttps = url.protocol === 'https:';
-    const requestFn = isHttps ? https.request : http.request;
-    const req = requestFn(
-      {
-        protocol: url.protocol,
-        hostname: url.hostname,
-        port: url.port ? Number(url.port) : isHttps ? 443 : 80,
-        path: `${url.pathname}${url.search}`,
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'content-length': Buffer.byteLength(payload).toString(),
-          ...headers,
-        },
-        rejectUnauthorized: isHttps ? tls.rejectUnauthorized : undefined,
-        ca: isHttps ? tls.ca : undefined,
-        cert: isHttps ? tls.cert : undefined,
-        key: isHttps ? tls.key : undefined,
-        passphrase: isHttps ? tls.passphrase : undefined,
-      },
-      (res) => {
-        let raw = '';
-        let totalBytes = 0;
-        res.setEncoding('utf8');
-        res.on('data', (chunk) => {
-          totalBytes += Buffer.byteLength(chunk, 'utf8');
-          if (totalBytes > maxResponseBytes) {
-            req.destroy(new Error('admission response too large'));
-            return;
-          }
-          raw += chunk;
-        });
-        res.on('end', () => {
-          let json: ValidationResponseBody | null = null;
-          try {
-            json = JSON.parse(raw) as ValidationResponseBody;
-          } catch {
-            // keep null
-          }
-          resolve({
-            status: res.statusCode ?? 500,
-            json,
-          });
-        });
-      },
+  if (token.length < MIN_TOKEN_CHARS) {
+    throw new RelayError(
+      "relay.invalid_config",
+      `${where}: tokens must be at least ${MIN_TOKEN_CHARS} characters (try \`openssl rand -hex 32\`).`,
     );
-    req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error(`admission request timed out after ${timeoutMs}ms`));
-    });
-    req.on('error', reject);
-    req.write(payload);
-    req.end();
-  });
+  }
 }
 
-export async function validateAdmission(
-  config: RelayConfig,
-  payload: {
-    token: string;
-    role: RelayRole;
-    workspaceId: string;
-    runtimeTargetId?: string;
-  },
-): Promise<AdmissionResult> {
-  const validateUrl = new URL('/api/runtime/internal/relay/validate', config.serverUrl);
-  const rejectUnauthorized = resolveServerTlsRejectUnauthorized(
-    validateUrl.toString(),
-    config.serverTlsVerify,
-  );
-  const ca =
-    config.serverCaCertPath && validateUrl.protocol === 'https:'
-      ? readTlsFileCached(config.serverCaCertPath)
-      : undefined;
-  const cert =
-    config.serverMtlsEnabled && validateUrl.protocol === 'https:'
-      ? readTlsFileCached(config.serverClientCertPath)
-      : undefined;
-  const key =
-    config.serverMtlsEnabled && validateUrl.protocol === 'https:'
-      ? readTlsFileCached(config.serverClientKeyPath)
-      : undefined;
-
-  let status = 500;
-  let json: ValidationResponseBody | null = null;
-  try {
-    const res = await postJson(
-      validateUrl,
-      {
-        relayToken: payload.token,
-        role: payload.role,
-        workspaceId: payload.workspaceId,
-        runtimeTargetId: payload.runtimeTargetId,
-      },
-      config.relayInternalKey
-        ? {
-            'x-relay-internal-key': config.relayInternalKey,
-          }
-        : {},
-      {
-        rejectUnauthorized,
-        ca,
-        cert,
-        key,
-        passphrase: config.serverClientKeyPassphrase,
-      },
-      config.admissionTimeoutMs,
-      config.admissionMaxResponseBytes,
+/** Token lists, compared in constant time over SHA-256 digests. Missing or unknown token: unauthorized. */
+export function tokenAdmission(options: TokenAdmissionOptions = {}): Admission {
+  const noneGiven = options.token === undefined && options.daemons === undefined && options.viewers === undefined;
+  const both = noneGiven ? process.env.VIEWPORT_RELAY_TOKEN || undefined : options.token;
+  const daemons = [...(both === undefined ? [] : [both]), ...(options.daemons ?? [])];
+  const viewers = [...(both === undefined ? [] : [both]), ...(options.viewers ?? [])];
+  if (daemons.length === 0 && viewers.length === 0) {
+    throw new RelayError(
+      "relay.invalid_config",
+      "No relay token. Set VIEWPORT_RELAY_TOKEN, pass tokenAdmission({ token }), or use openAdmission() on loopback.",
     );
-    status = res.status;
-    json = res.json;
-  } catch (error) {
-    if (
-      error instanceof Error &&
-      error.message.toLowerCase().includes('response too large')
-    ) {
-      return {
-        ok: false,
-        status: 502,
-        reason: 'ADMISSION_RESPONSE_TOO_LARGE',
-      };
-    }
-    return {
-      ok: false,
-      status: 504,
-      reason: error instanceof Error ? error.message : 'ADMISSION_TIMEOUT',
-    };
   }
-
-  if (!json) {
-    return { ok: false, status, reason: 'INVALID_JSON' };
-  }
-
-  const admissionOk = status >= 200 && status < 300 && json.ok === true;
-  if (!admissionOk) {
-    return {
-      ok: false,
-      status,
-      reason: json.reason || json.error || 'VALIDATION_FAILED',
-    };
-  }
-
-  const claimsParsed = AdmissionClaimsSchema.safeParse(json.claims);
-  if (!claimsParsed.success) {
-    return { ok: false, status, reason: 'INVALID_CLAIMS' };
-  }
-
-  return {
-    ok: true,
-    status,
-    reason: json.reason || json.error || 'VALIDATION_FAILED',
-    claims: claimsParsed.data,
+  for (const t of daemons) checkToken(t, "daemon token");
+  for (const t of viewers) checkToken(t, "viewer token");
+  const digests = { daemon: daemons.map(sha256), viewer: viewers.map(sha256) };
+  return async ({ role, token }) => {
+    if (token === undefined || !isTokenChars(token)) return { ok: false, code: "relay.unauthorized" };
+    const forRole = matchesDigest(token, digests[role]);
+    const forOther = matchesDigest(token, digests[role === "daemon" ? "viewer" : "daemon"]);
+    if (forRole) return { ok: true, principal: `${role}-token` };
+    return { ok: false, code: forOther ? "relay.forbidden" : "relay.unauthorized" };
   };
 }
+
+/** Admits anyone from a loopback address. For tests and local development; the relay refuses it off loopback. */
+export function openAdmission(): Admission {
+  const admission: Admission = async ({ ip }) =>
+    isLoopbackIp(ip) ? { ok: true, principal: "open" } : { ok: false, code: "relay.forbidden" };
+  Object.defineProperty(admission, OPEN, { value: true });
+  return admission;
+}
+
+export const isOpenAdmission = (admission: Admission): boolean =>
+  (admission as unknown as Record<symbol, unknown>)[OPEN] === true;

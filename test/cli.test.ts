@@ -1,0 +1,89 @@
+import { describe, expect, test } from "vitest";
+import { jsonLogger, parseCli, runCli, USAGE } from "../src/cli.js";
+import { connectDaemon } from "../src/testing/index.js";
+import { TOKEN } from "./helpers.js";
+
+const io = () => {
+  const out: string[] = [];
+  const err: string[] = [];
+  return { out, err, io: { out: (s: string) => out.push(s), err: (s: string) => err.push(s) } };
+};
+
+describe("viewport-relay CLI (DESIGN 3)", () => {
+  test("refuses to start with no token", () => {
+    expect(() => parseCli([], {})).toThrow(/No token/);
+  });
+
+  test("--open only on loopback and never with tokens", () => {
+    expect(parseCli(["--open"], {})).toMatchObject({ listen: { host: "127.0.0.1", port: 7072 } });
+    expect(() => parseCli(["--open", "--host", "0.0.0.0"], {})).toThrow(/loopback/);
+    expect(() => parseCli(["--open", "--token", TOKEN], {})).toThrow(/--open/);
+  });
+
+  test("flags override env; env lists are comma separated; limits by flag or env", () => {
+    const config = parseCli(["--port", "9000", "--limit", "maxViewersPerHub=3"], {
+      VIEWPORT_RELAY_TOKEN: TOKEN,
+      VIEWPORT_RELAY_PORT: "8000",
+      VIEWPORT_RELAY_HOST: "0.0.0.0",
+      VIEWPORT_RELAY_PUBLIC_URL: "wss://relay.example",
+      VIEWPORT_RELAY_ADMIN_TOKEN: "admin-token-0123456789",
+      VIEWPORT_RELAY_TRUSTED_PROXIES: "10.0.0.0/8, 10.1.1.1",
+      VIEWPORT_RELAY_DAEMON_TOKENS: "daemon-a-0123456789ab,daemon-b-0123456789ab",
+      VIEWPORT_RELAY_MAX_MESSAGE_BYTES: "2048",
+    });
+    expect(config).toMatchObject({
+      listen: { host: "0.0.0.0", port: 9000 },
+      relay: {
+        publicUrl: "wss://relay.example",
+        adminToken: "admin-token-0123456789",
+        trustedProxies: ["10.0.0.0/8", "10.1.1.1"],
+        limits: { maxMessageBytes: 2048, maxViewersPerHub: 3 },
+      },
+    });
+  });
+
+  test("bad input is a config error", () => {
+    const env = { VIEWPORT_RELAY_TOKEN: TOKEN };
+    expect(() => parseCli(["--port", "99999"], env)).toThrow(/port/);
+    expect(() => parseCli(["--port", "abc"], env)).toThrow(/port/);
+    expect(() => parseCli(["--limit", "nope=1"], env)).toThrow(/Unknown limit/);
+    expect(() => parseCli(["--tls-cert", "x.pem"], env)).toThrow(/go together/);
+    expect(() => parseCli(["--wat"], env)).toThrow();
+    expect(parseCli(["--help"], {})).toBe("help");
+    expect(parseCli(["-v"], {})).toBe("version");
+  });
+
+  test("runCli: help, version, errors, and a real relay that registers a daemon", async () => {
+    const help = io();
+    expect((await runCli(["--help"], {}, help.io)).code).toBe(0);
+    expect(help.out.join("")).toBe(USAGE);
+    const version = io();
+    expect((await runCli(["--version"], {}, version.io)).code).toBe(0);
+    expect(version.out.join("")).toMatch(/^\d+\.\d+\.\d+\n$/);
+    const bad = io();
+    expect((await runCli([], {}, bad.io)).code).toBe(2);
+    expect(bad.err.join("")).toMatch(/No token/);
+    const unlistenable = io();
+    expect((await runCli(["--token", TOKEN, "--host", "0.0.0.0", "--port", "0"], {}, unlistenable.io)).code).toBe(1);
+
+    const run = io();
+    const { code, relay } = await runCli(["--token", TOKEN, "--port", "0"], {}, run.io);
+    expect(code).toBe(0);
+    const url = /listening on (\S+) /.exec(run.err.join(""))?.[1];
+    expect(url).toMatch(/^ws:\/\/127\.0\.0\.1:\d+$/);
+    const daemon = await connectDaemon(url!, { origin: relay!.origin!, token: TOKEN });
+    expect(run.err.join("")).toContain('"message":"hub_online"');
+    expect(run.err.join("")).not.toContain(TOKEN);
+    daemon.ws.terminate();
+    await relay!.close();
+  });
+
+  test("jsonLogger writes one JSON line per event and drops debug", () => {
+    const lines: string[] = [];
+    const log = jsonLogger((l) => lines.push(l));
+    log.debug("hidden");
+    log.warn("w", { a: 1 });
+    expect(lines).toHaveLength(1);
+    expect(JSON.parse(lines[0]!)).toMatchObject({ level: "warn", message: "w", a: 1 });
+  });
+});

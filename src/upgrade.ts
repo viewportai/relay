@@ -1,0 +1,169 @@
+import type { IncomingMessage } from "node:http";
+import type { Duplex } from "node:stream";
+import type { WebSocket, WebSocketServer } from "ws";
+import type { Admission, AdmissionResult, Role } from "./admission.js";
+import { CLOSE, CLOSE_REASON } from "./errors.js";
+import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
+import { HUB_ID } from "./register.js";
+import { isTokenChars, resolveClientIp } from "./security.js";
+
+export const SUBPROTOCOL = "viewport.relay.v1";
+/** `retry_after_ms` sent when a connection cap (not the upgrade rate) refuses a socket. */
+export const CAP_RETRY_AFTER_MS = 5_000;
+/** A rejected socket gets this long to read its close frame before it is destroyed. */
+export const REJECT_GRACE_MS = 2_000;
+
+/**
+ * The token from `Authorization: Bearer <token>` or `Sec-WebSocket-Protocol: viewport.relay.v1, auth.<token>`
+ * (wire 6.1). Anything ambiguous (two `auth.` entries, `auth.` without `viewport.relay.v1`, a non-bearer
+ * Authorization header, two forms that disagree) is refused rather than guessed at.
+ */
+export function parseUpgradeAuth(
+  authorization: string | undefined,
+  protocol: string | undefined,
+): { ok: true; token: string | undefined } | { ok: false } {
+  let fromHeader: string | undefined;
+  if (authorization !== undefined) {
+    const match = /^Bearer (\S+)$/i.exec(authorization.trim());
+    if (!match?.[1] || !isTokenChars(match[1])) return { ok: false };
+    fromHeader = match[1];
+  }
+  let fromProtocol: string | undefined;
+  if (protocol !== undefined) {
+    const entries = protocol
+      .split(",")
+      .map((e) => e.trim())
+      .filter((e) => e.length > 0);
+    const auths = entries.filter((e) => e.startsWith("auth."));
+    if (auths.length > 1) return { ok: false };
+    if (auths.length === 1) {
+      const token = auths[0]!.slice("auth.".length);
+      if (!entries.includes(SUBPROTOCOL) || !token || !isTokenChars(token)) return { ok: false };
+      fromProtocol = token;
+    }
+  }
+  if (fromHeader !== undefined && fromProtocol !== undefined && fromHeader !== fromProtocol) return { ok: false };
+  return { ok: true, token: fromHeader ?? fromProtocol };
+}
+
+export interface UpgradeHost {
+  limits: RelayLimits;
+  admission: Admission;
+  isTrustedProxy: (ip: string) => boolean;
+  limiter: FixedWindowRateLimiter;
+  now(): number;
+  wss: Record<Role, WebSocketServer>;
+  /** False while the relay has no public origin (no public_url and not listening): daemons are refused. */
+  originKnown(): boolean;
+  connectionCount(): number;
+  ipCount(ip: string): number;
+  hubViewerCount(hub: string): number;
+  count(metric: string, labels?: Record<string, string>): void;
+  warn(message: string, fields: Record<string, unknown>): void;
+  accept(role: Role, ws: WebSocket, context: { ip: string; hub?: string; principal?: string }): void;
+}
+
+function rejectHttp(socket: Duplex, status: string, headers: string[] = []): void {
+  if (socket.writable) socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${headers.join("")}\r\n`);
+  socket.destroy();
+}
+
+/**
+ * Complete the upgrade only to close it with a wire close code: browsers cannot read an HTTP status, so a 4001 or
+ * 4008 is the only refusal they can see (wire 6.4). `relay.rate_limited` is preceded by its status frame (wire 6.2).
+ */
+function rejectWithClose(
+  wss: WebSocketServer,
+  req: IncomingMessage,
+  socket: Duplex,
+  head: Buffer,
+  code: number,
+  retryAfterMs?: number,
+): void {
+  if (socket.destroyed) return;
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    if (retryAfterMs !== undefined) {
+      ws.send(JSON.stringify({ type: "status", code: "relay.rate_limited", retry_after_ms: retryAfterMs }));
+    }
+    ws.close(code, CLOSE_REASON[code] ?? "");
+    setTimeout(() => ws.terminate(), REJECT_GRACE_MS).unref();
+  });
+}
+
+/**
+ * The upgrade pipeline: path, upgrade rate per IP, auth parse, admission, hub id, connection caps, then accept.
+ * The caps are re-checked after the async admission, and from there to `accept` everything is synchronous, so two
+ * concurrent upgrades cannot both take the last slot.
+ */
+export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, socket: Duplex, head: Buffer) {
+  socket.on("error", () => socket.destroy());
+  const url = new URL(req.url ?? "/", "http://relay.invalid");
+  const role: Role | undefined =
+    url.pathname === "/v1/daemon" ? "daemon" : url.pathname === "/v1/viewer" ? "viewer" : undefined;
+  if (!role) {
+    host.count("relay_upgrades_total", { role: "none", result: "not_found" });
+    return rejectHttp(socket, "404 Not Found");
+  }
+  const wss = host.wss[role];
+  const ip = resolveClientIp(req.socket.remoteAddress, req.headers["x-forwarded-for"], host.isTrustedProxy);
+  const reject = (result: string, code: number, retryAfterMs?: number) => {
+    host.count("relay_upgrades_total", { role, result });
+    rejectWithClose(wss, req, socket, head, code, retryAfterMs);
+  };
+
+  const rate = host.limiter.hit(ip, host.now());
+  if (!rate.allowed) {
+    // Past twice the limit, stop paying for WebSocket handshakes: plain 429.
+    if (rate.overBy > host.limits.upgradesPerMinutePerIp) {
+      host.count("relay_upgrades_total", { role, result: "rate_limited_http" });
+      return rejectHttp(socket, "429 Too Many Requests", [`Retry-After: ${Math.ceil(rate.retryAfterMs / 1000)}\r\n`]);
+    }
+    return reject("rate_limited", CLOSE.rateLimited, rate.retryAfterMs);
+  }
+
+  const auth = parseUpgradeAuth(req.headers.authorization, req.headers["sec-websocket-protocol"]);
+  if (!auth.ok) return reject("unauthorized", CLOSE.unauthorized);
+
+  let hub: string | undefined;
+  if (role === "viewer") {
+    const hubs = url.searchParams.getAll("hub");
+    hub = hubs.length === 1 && HUB_ID.test(hubs[0]!) ? hubs[0] : undefined;
+  }
+
+  let decision: AdmissionResult;
+  try {
+    decision = await host.admission({ role, token: auth.token, ip, ...(hub ? { hub } : {}) });
+  } catch (error) {
+    host.warn("admission_error", { role, ip, error: error instanceof Error ? error.message : String(error) });
+    return reject("admission_error", CLOSE.internalError);
+  }
+  if (socket.destroyed) return;
+  if (!decision.ok) {
+    return reject(
+      decision.code === "relay.forbidden" ? "forbidden" : "unauthorized",
+      decision.code === "relay.forbidden" ? CLOSE.forbidden : CLOSE.unauthorized,
+    );
+  }
+  if (role === "viewer" && !hub) return reject("hub_unknown", CLOSE.hubUnknown);
+  if (role === "daemon" && !host.originKnown()) {
+    host.warn("daemon_refused_no_origin", { ip });
+    return reject("no_origin", CLOSE.internalError);
+  }
+
+  const { limits } = host;
+  if (host.connectionCount() >= limits.maxConnections)
+    return reject("cap_total", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  if (host.ipCount(ip) >= limits.maxConnectionsPerIp) return reject("cap_ip", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  if (hub && host.hubViewerCount(hub) >= limits.maxViewersPerHub) {
+    return reject("cap_hub", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  }
+
+  wss.handleUpgrade(req, socket, head, (ws) => {
+    host.count("relay_upgrades_total", { role, result: "accepted" });
+    host.accept(role, ws, {
+      ip,
+      ...(hub ? { hub } : {}),
+      ...(decision.principal ? { principal: decision.principal } : {}),
+    });
+  });
+}
