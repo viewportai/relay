@@ -111,7 +111,7 @@ export interface BackoffOptions {
   ttlMs: number;
   /** Offenders remembered at once; the least recently cut are evicted first. Default 10,000. */
   maxEntries: number;
-  /** Cuts forgiven before the delay starts. Default 0; tokens get 2, since one token may be shared by many viewers. */
+  /** Cuts forgiven before the delay starts. Default 0 here; the relay forgives one cut per (IP, hub). */
   graceStrikes: number;
 }
 
@@ -129,7 +129,7 @@ interface Offense {
 }
 
 /**
- * Recent offenders (sockets cut for flooding or not reading), keyed by IP or hashed token. Each cut doubles the time
+ * Recent offenders (sockets cut for flooding or not reading), keyed by (IP, hub) in the relay. Each cut doubles the time
  * the key's next upgrades are refused. Bounded: least recently cut keys are evicted past `maxEntries`, and a key
  * expires `ttlMs` after its block ends, so a clean reconnect after that starts from zero.
  */

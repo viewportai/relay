@@ -1,9 +1,15 @@
+import fs from "node:fs/promises";
+import { createServer } from "node:http";
 import type { Socket } from "node:net";
+import os from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import type { WebSocket } from "ws";
+import { tokenAdmission } from "../src/admission.js";
 import { CLOSE } from "../src/errors.js";
 import { OffenderTable } from "../src/limits.js";
-import { OP, type TestRelay, testRelay } from "../src/testing/index.js";
+import { createRelay } from "../src/relay.js";
+import { connectDaemon, connectViewer, OP, type TestRelay, testRelay } from "../src/testing/index.js";
 import { ADMIN_TOKEN, raw, sleep, until } from "./helpers.js";
 
 let r: TestRelay;
@@ -13,6 +19,18 @@ afterEach(async () => {
 
 const socket = (ws: WebSocket) => (ws as unknown as { _socket: Socket })._socket;
 const FRAME = 65_600 + 5;
+
+/** Bytes the relay has not yet handed to the kernel on `ws` (what it writes advances libuv's queue, byte by byte). */
+function unwritten(ws: WebSocket): number {
+  const k = (
+    ws as unknown as { _socket: Socket & { _writableState: { writelen: number }; _handle: { writeQueueSize: number } } }
+  )._socket;
+  return (
+    Math.max(0, ws.bufferedAmount - k.writableLength) +
+    Math.max(0, k.writableLength - k._writableState.writelen) +
+    k._handle.writeQueueSize
+  );
+}
 
 /** The relay's own daemon socket buffer, read off its sessions (independent of any metric). */
 function daemonBuffered(): number {
@@ -169,7 +187,7 @@ describe("daemon socket hard cap (round 4 H-R1)", () => {
 });
 
 describe("backoff after a cut (round 4 H-R1)", () => {
-  test("a viewer cut for not reading waits, doubling per cut; honest reconnects are never delayed", async () => {
+  test("a viewer cut for not reading waits after its forgiven first cut, doubling; honest reconnects are never delayed", async () => {
     let now = 1_000_000;
     r = await testRelay({
       limits: { maxBufferedBytes: 64 * 1024 },
@@ -203,7 +221,9 @@ describe("backoff after a cut (round 4 H-R1)", () => {
       void v.closed.then((c) => {
         code = c.code;
       });
-      for (let i = 0; i < 400 && code === undefined; i++) {
+      // The client is paused and cannot see its close yet: watch the relay drop it.
+      const attached = r.relay.stats().viewers;
+      for (let i = 0; i < 400 && r.relay.stats().viewers === attached; i++) {
         daemon.send(conn, Buffer.alloc(64 * 1024, 7));
         await sleep(2);
       }
@@ -219,6 +239,7 @@ describe("backoff after a cut (round 4 H-R1)", () => {
       return status.retry_after_ms;
     };
 
+    await cutOnce(); // forgiven: the next attach is accepted at once
     await cutOnce();
     expect(await refused()).toBe(1_000);
     now += 1_000;
@@ -228,10 +249,10 @@ describe("backoff after a cut (round 4 H-R1)", () => {
     const ok = await r.viewer(daemon.hub);
     await ok.online();
     const m = await metrics();
-    expect(m.get('relay_cuts_total{reason="slow_consumer"}')).toBe(2);
+    expect(m.get('relay_cuts_total{reason="slow_consumer"}')).toBe(3);
     expect(m.get("relay_backoffs_total")).toBe(2);
     expect(m.get('relay_upgrades_total{role="viewer",result="backoff"}')).toBe(2);
-    expect(m.get('relay_offenders{key="ip"}')).toBe(1);
+    expect(m.get('relay_offenders{key="ip_hub"}')).toBe(1);
   }, 60_000);
 
   test("the offender table doubles, caps, forgives a token's first cuts, expires and stays bounded", () => {
@@ -255,4 +276,255 @@ describe("backoff after a cut (round 4 H-R1)", () => {
     expect(tokens.strike("tok", 0)).toBe(0);
     expect(tokens.strike("tok", 0)).toBe(100);
   });
+});
+
+/** A viewer from `ip` (via X-Forwarded-For) on `daemon`'s hub, cut for not reading. */
+async function cutFrom(daemon: Awaited<ReturnType<TestRelay["daemon"]>>, ip: string, token: string): Promise<void> {
+  // Frames left from earlier viewers (an open and close from a probe) must not be taken for this one's open.
+  for (;;) {
+    try {
+      await daemon.nextFrame(100);
+    } catch {
+      break;
+    }
+  }
+  const v = raw(`${r.url}/v1/viewer?hub=${daemon.hub}`, {
+    headers: { authorization: `Bearer ${token}`, "x-forwarded-for": ip },
+  });
+  await v.opened;
+  let open = await daemon.nextFrame();
+  while (open.op !== OP.open) open = await daemon.nextFrame();
+  await until(() => v.messages.includes(JSON.stringify({ type: "status", code: "relay.hub_online" })));
+  socket(v.ws).pause();
+  let code: number | undefined;
+  void v.closed.then((c) => {
+    code = c.code;
+  });
+  // The client is paused and cannot see its close yet: watch the relay drop it.
+  const attached = r.relay.stats().viewers;
+  for (let i = 0; i < 400 && r.relay.stats().viewers === attached; i++) {
+    daemon.send(open.conn, Buffer.alloc(64 * 1024, 7));
+    await sleep(2);
+  }
+  socket(v.ws).resume();
+  await until(() => code !== undefined, 15_000);
+  expect(code).toBe(CLOSE.slowConsumer);
+}
+
+/** The first status a fresh viewer hears. */
+async function firstStatus(hub: string, headers: Record<string, string> = {}): Promise<string> {
+  const v = raw(`${r.url}/v1/viewer?hub=${hub}`, { headers });
+  const status = JSON.parse((await v.next()) as string) as { code: string };
+  v.ws.terminate();
+  return status.code;
+}
+
+describe("backoff keys (round 4 re-review)", () => {
+  const SHARED = "shared-viewer-token-0123456789";
+
+  // HIGH: tokenAdmission gives every viewer the same token. Cuts from three IPs on one slow hub must not lock a
+  // fresh honest viewer out of a different, healthy hub (or out of the slow hub from a new IP).
+  test("cuts on a slow hub from three IPs never lock out a fresh viewer sharing the token", async () => {
+    r = await testRelay({
+      admission: tokenAdmission({ token: SHARED }),
+      trustedProxies: ["127.0.0.1"],
+      limits: { maxBufferedBytes: 64 * 1024 },
+      adminToken: ADMIN_TOKEN,
+    });
+    const slow = await r.daemon({ token: SHARED });
+    const healthy = await r.daemon({ token: SHARED });
+    for (const ip of ["203.0.113.1", "203.0.113.2", "203.0.113.3"]) await cutFrom(slow, ip, SHARED);
+    const auth = { authorization: `Bearer ${SHARED}` };
+    expect(await firstStatus(healthy.hub, { ...auth, "x-forwarded-for": "198.51.100.7" })).toBe("relay.hub_online");
+    expect(await firstStatus(slow.hub, { ...auth, "x-forwarded-for": "198.51.100.8" })).toBe("relay.hub_online");
+  }, 60_000);
+
+  // MEDIUM: one office or CGNAT address. A cut on one hub never touches another hub, and the first cut is forgiven.
+  test("backoff is per (IP, hub) with one forgiven cut: a shared IP still reaches healthy hubs", async () => {
+    r = await testRelay({
+      admission: tokenAdmission({ token: SHARED }),
+      trustedProxies: ["127.0.0.1"],
+      limits: { maxBufferedBytes: 64 * 1024 },
+      adminToken: ADMIN_TOKEN,
+    });
+    const slow = await r.daemon({ token: SHARED });
+    const healthy = await r.daemon({ token: SHARED });
+    const office = { authorization: `Bearer ${SHARED}`, "x-forwarded-for": "192.0.2.10" };
+    await cutFrom(slow, "192.0.2.10", SHARED);
+    expect(await firstStatus(slow.hub, office)).toBe("relay.hub_online"); // forgiven
+    await cutFrom(slow, "192.0.2.10", SHARED);
+    expect(await firstStatus(slow.hub, office)).toBe("relay.rate_limited");
+    expect(await firstStatus(healthy.hub, office)).toBe("relay.hub_online");
+  }, 60_000);
+});
+
+describe("gated hubs over time (round 4 re-review L1-L3)", () => {
+  // L1: a daemon that keeps draining, however slowly, is not shed for staying gated past slowDaemonMs. Served over
+  // a unix socket (small fixed kernel buffers; loopback TCP autotuning swallows megabytes in one lump), and on a
+  // fake clock, so the gate spans exactly two half periods with real drain progress between them.
+  test("a daemon that keeps draining stays gated past slowDaemonMs and is not shed; every frame arrives", async () => {
+    let now = 1_000_000;
+    const budget = 512 * 1024;
+    const token = "unix-relay-token-0123456789";
+    const relay = createRelay({
+      admission: tokenAdmission({ token }),
+      publicUrl: "ws://relay.test",
+      limits: { maxBufferedBytes: budget },
+      slowDaemonMs: 1_000,
+      clock: { now: () => now },
+    });
+    const sock = path.join(os.tmpdir(), `vpr-l1-${process.pid}-${Date.now()}.sock`);
+    const server = createServer((req, res) => relay.handleRequest(req, res));
+    server.on("upgrade", (req, sk, head) => relay.handleUpgrade(req, sk, head));
+    await new Promise<void>((resolve) => server.listen(sock, resolve));
+    const clients: WebSocket[] = [];
+    try {
+      const url = `ws+unix://${sock}:`;
+      const daemon = await connectDaemon(url, { token, origin: relay.origin! });
+      clients.push(daemon.ws);
+      const sessions = (relay as unknown as { sessions: Set<{ kind: string; ws: WebSocket; gatedSince?: number }> })
+        .sessions;
+      // The relay's session for the daemon, while the relay still holds it (undefined once shed).
+      const relaySide = () => [...sessions].find((x) => x.kind === "daemon");
+      const buffered = () => relaySide()?.ws.bufferedAmount ?? 0;
+      // Twelve viewers, each under its 131 KB floor, so none is shed and only the hard cap holds them back.
+      const viewers = [];
+      for (let i = 0; i < 12; i++) {
+        const v = await connectViewer(url, daemon.hub, { token });
+        clients.push(v.ws);
+        await v.online();
+        viewers.push({ v, conn: (await daemon.nextOpen()).conn, sent: 0 });
+      }
+      const cuts: number[] = [];
+      for (const { v } of viewers) void v.closed.then((c) => cuts.push(c.code));
+      let daemonClosed = false;
+      void daemon.closed.then(() => {
+        daemonClosed = true;
+      });
+      const s = socket(daemon.ws);
+      // ws resumes its socket whenever its receiver drains; hold it paused so only the reads below take data.
+      const resume = s.resume.bind(s);
+      s.resume = () => s;
+      s.pause();
+      const fillDeadline = Date.now() + 20_000;
+      while (relaySide() && relaySide()?.gatedSince === undefined && Date.now() < fillDeadline) {
+        for (const x of viewers) {
+          if (x.v.ws.bufferedAmount > 256 * 1024) continue;
+          const msg = Buffer.alloc(8 * 1024, 5);
+          msg.writeUInt32BE(x.sent++, 0);
+          x.v.send(msg);
+        }
+        await sleep(2);
+      }
+      expect(relaySide()?.gatedSince).toBeDefined();
+      for (let step = 0; step < 2; step++) {
+        now += 500; // half the period, no progress yet
+        await sleep(60);
+        // Drain about 80 KiB to the kernel (more than the 64 KiB progress step), still over the budget.
+        const level = () => {
+          const side = relaySide();
+          return side ? unwritten(side.ws) : 0;
+        };
+        const mark = level();
+        while (mark - level() < 80 * 1024 && relaySide()) {
+          resume(); // one tick of real reading, then paused again
+          await new Promise((r) => setImmediate(r));
+          s.pause();
+          await sleep(5);
+        }
+        expect(relaySide()).toBeDefined(); // not shed
+        expect(buffered()).toBeGreaterThan(budget);
+        expect(relaySide()?.gatedSince).toBeDefined();
+        await sleep(60); // the gate poll sees the progress
+      }
+      now += 400; // 1.4 periods since the gate, 0.9 since the last progress
+      await sleep(100);
+      expect(daemonClosed).toBe(false);
+      expect(relay.stats().daemons).toBe(1);
+      s.resume = resume;
+      s.resume();
+      const seen = new Map<number, number>(viewers.map(({ conn }) => [conn, 0]));
+      const total = viewers.reduce((n, x) => n + x.sent, 0);
+      for (let k = 0; k < total; k++) {
+        const frame = await daemon.nextFrame(10_000);
+        expect(frame.body.readUInt32BE(0)).toBe(seen.get(frame.conn));
+        seen.set(frame.conn, seen.get(frame.conn)! + 1);
+      }
+      expect(cuts).toEqual([]);
+      expect(daemonClosed).toBe(false);
+    } finally {
+      for (const ws of clients) ws.terminate();
+      await relay.close();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      await fs.rm(sock, { force: true });
+    }
+  }, 60_000);
+
+  // L2: viewers paused by the gate still notice their peer is gone, so dead sockets do not hold the hub's slots.
+  test("dead viewers paused by the gate are noticed and free their hub slots", async () => {
+    r = await testRelay({
+      limits: { maxBufferedBytes: 64 * 1024, maxViewersPerHub: 4 },
+      adminToken: ADMIN_TOKEN,
+      slowDaemonMs: 30_000,
+    });
+    const daemon = await r.daemon();
+    const honest = [];
+    for (let i = 0; i < 2; i++) {
+      const v = await r.viewer(daemon.hub);
+      await v.online();
+      await daemon.nextOpen();
+      honest.push(v);
+    }
+    socket(daemon.ws).pause();
+    const deadline = Date.now() + 10_000;
+    while (((await metrics()).get("relay_gated_total") ?? 0) < 1 && Date.now() < deadline) {
+      for (const v of honest) v.send(Buffer.alloc(16 * 1024, 1));
+      await sleep(2);
+    }
+    const attackers = [await r.viewer(daemon.hub), await r.viewer(daemon.hub)];
+    await until(() => r.relay.stats().viewers === 4);
+    expect(await firstStatus(daemon.hub)).toBe("relay.rate_limited"); // full
+    // Each sends enough to fill the paused socket's read buffer, then a plain FIN (no RST): the EOF sits unread.
+    for (const a of attackers) for (let i = 0; i < 6; i++) a.send(Buffer.alloc(16 * 1024, 9));
+    await sleep(100);
+    for (const a of attackers) socket(a.ws).destroySoon();
+    await until(() => r.relay.stats().viewers === 2, 5_000);
+    expect(r.relay.stats().daemons).toBe(1);
+  }, 30_000);
+
+  // L3: a viewer the relay itself paused cannot answer pings; it must not be killed for that.
+  test("paused viewers and a gated daemon outlive missed pings while the gate holds", async () => {
+    r = await testRelay({
+      limits: { maxBufferedBytes: 64 * 1024, pingIntervalMs: 100 },
+      adminToken: ADMIN_TOKEN,
+      slowDaemonMs: 30_000,
+    });
+    const daemon = await r.daemon();
+    const viewers = [];
+    for (let i = 0; i < 2; i++) {
+      const v = await r.viewer(daemon.hub);
+      await v.online();
+      viewers.push({ v, conn: (await daemon.nextOpen()).conn });
+    }
+    const closed: string[] = [];
+    void daemon.closed.then(() => closed.push("daemon"));
+    for (const { v } of viewers) void v.closed.then(() => closed.push("viewer"));
+    socket(daemon.ws).pause();
+    let sent = 0;
+    const deadline = Date.now() + 10_000;
+    while (((await metrics()).get("relay_gated_total") ?? 0) < 1 && Date.now() < deadline) {
+      for (const { v } of viewers) v.send(Buffer.alloc(16 * 1024, 1));
+      sent++;
+      await sleep(2);
+    }
+    await sleep(1_000); // ten ping intervals with the gate held
+    expect(closed).toEqual([]);
+    socket(daemon.ws).resume();
+    let frames = 0;
+    while (frames < sent * viewers.length) {
+      const frame = await daemon.nextFrame(10_000);
+      if (frame.op === OP.data) frames++;
+    }
+    expect(closed).toEqual([]);
+  }, 30_000);
 });
