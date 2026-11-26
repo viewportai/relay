@@ -132,7 +132,8 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
 
   let decision: AdmissionResult;
   try {
-    decision = await host.admission({ role, token: auth.token, ip, ...(hub ? { hub } : {}) });
+    const forwarded = req.headers["x-forwarded-for"] !== undefined || req.headers.forwarded !== undefined;
+    decision = await host.admission({ role, token: auth.token, ip, forwarded, ...(hub ? { hub } : {}) });
   } catch (error) {
     host.warn("admission_error", { role, ip, error: error instanceof Error ? error.message : String(error) });
     return reject("admission_error", CLOSE.internalError);

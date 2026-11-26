@@ -492,7 +492,7 @@ class RelayServer implements Relay {
       binary: true,
     });
     viewer.ws.send(status("relay.hub_online"));
-    if (this.overBuffered(daemon)) this.dropDaemon(daemon, CLOSE.slowConsumer);
+    if (this.overBuffered(daemon)) this.dropViewer(viewer, CLOSE.slowConsumer, true);
   }
 
   // ── viewers (wire 6.2) ─────────────────────────────────────────────────────
@@ -527,8 +527,11 @@ class RelayServer implements Relay {
     if (session.conn === undefined || !daemon) return this.count("relay_dropped_frames_total", { reason: "offline" });
     this.count("relay_frames_total", { direction: "to_daemon" });
     this.count("relay_bytes_total", { direction: "to_daemon" }, data.byteLength);
+    // The daemon socket is shared by every viewer of the hub: one viewer must not get it dropped. A viewer whose
+    // traffic finds (or leaves) it over its buffer budget is the one cut off, with relay.slow_consumer.
+    if (this.overBuffered(daemon)) return this.dropViewer(session, CLOSE.slowConsumer, true);
     daemon.ws.send(encodeFrame(OP.data, session.conn, data), { binary: true });
-    if (this.overBuffered(daemon)) this.dropDaemon(daemon, CLOSE.slowConsumer);
+    if (this.overBuffered(daemon)) this.dropViewer(session, CLOSE.slowConsumer, true);
   }
 
   private detachViewer(viewer: ViewerSession): void {

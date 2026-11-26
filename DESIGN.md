@@ -38,7 +38,7 @@ const { url } = await relay.listen({ port: 0 });
 | Concept | Meaning |
 |---|---|
 | Hub | One daemon's routing point. Hub id = `daemon_id`, proven by the daemon's key at registration (wire 6.1) |
-| Admission | Decides whether a socket may use the relay: `tokenAdmission()` default (reads `VIEWPORT_RELAY_TOKEN`), `openAdmission()` for loopback dev, or any function |
+| Admission | Decides whether a socket may use the relay: `tokenAdmission()` default (reads `VIEWPORT_RELAY_TOKEN`), `openAdmission()` for loopback dev (it refuses any request carrying `X-Forwarded-For` or `Forwarded`, since behind a proxy every request looks like loopback), or any function |
 | Connection | A viewer socket attached to a hub, multiplexed onto the daemon socket by a 4-byte `conn` id |
 | Limits | Message size, buffered bytes, connections per IP / hub / total, upgrade rate |
 
@@ -65,7 +65,7 @@ type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; h
 
 ```ts
 tokenAdmission(options?: { token?: string; daemons?: string[]; viewers?: string[] }): Admission  // token: both roles
-openAdmission(): Admission                                                                      // loopback only
+openAdmission(): Admission                                                                      // loopback only, never proxied
 ```
 
 CLI `viewport-relay` with flags or env `VIEWPORT_RELAY_*` (`TOKEN`, `DAEMON_TOKENS`, `VIEWER_TOKENS`, `HOST`,
@@ -117,7 +117,10 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - A daemon `close` reaches the viewer as 4100 with the daemon's reason (clipped to 123 bytes), whatever code the
     daemon put in the frame. A viewer text frame is closed with 1003.
   - `ip_hash` = HMAC-SHA256(per-process salt, hub || 0 || ip), hex: stable per hub, not linkable across hubs.
-  - Buffer limit applies to each socket; a slow daemon socket is closed (hub offline), not throttled.
+  - Buffer limit applies to each socket. A slow viewer socket is closed with 4013. The daemon socket is shared by
+    every viewer of its hub, so it is never closed for a viewer's traffic: the viewer whose message finds or leaves
+    it over budget is closed with 4013 instead (final review M2). A dead daemon is still found by ping.
+  - `maxMessageBytes` defaults to 65,600: one channel message (a frame tag plus one Noise message) with a little room.
   - On hub replacement viewers hear `hub_offline` then `hub_online` and get a new `conn` on the new socket.
 - The relay never parses `data` bodies. Hub ownership is proven, so a token holder cannot hijack another daemon's
   hub, and pairing goes through the daemon's key, so a malicious relay can deny service but cannot read or pair.

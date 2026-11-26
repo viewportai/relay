@@ -16,7 +16,7 @@ const pause = (ws: WebSocket) => (ws as unknown as { _socket: Socket })._socket.
 describe("limits (wire 6.3)", () => {
   test("defaults are the contract's", () => {
     expect(DEFAULT_LIMITS).toEqual({
-      maxMessageBytes: 1024 * 1024,
+      maxMessageBytes: 65_600,
       maxBufferedBytes: 4 * 1024 * 1024,
       maxViewersPerHub: 64,
       maxConnections: 2000,
@@ -71,7 +71,7 @@ describe("limits (wire 6.3)", () => {
     await viewer.online();
     const { conn } = await daemon.nextOpen();
     pause(viewer.ws);
-    const chunk = Buffer.alloc(256 * 1024, 7);
+    const chunk = Buffer.alloc(64 * 1024, 7);
     let closeFrame: { op: number; conn: number; body: Buffer } | undefined;
     const watch = (async () => {
       closeFrame = await daemon.nextFrame(15_000);
@@ -87,25 +87,33 @@ describe("limits (wire 6.3)", () => {
     expect(r.relay.stats().hubs).toBe(1); // the daemon is fine
   });
 
-  test("a daemon that stops reading is closed with relay.slow_consumer; viewers go offline", async () => {
+  test("a viewer that floods a slow daemon socket is cut off with 4013; the daemon and other viewers stay", async () => {
     r = await testRelay({ limits: { maxBufferedBytes: 64 * 1024 } });
     const daemon = await r.daemon();
-    const viewer = await r.viewer(daemon.hub);
-    await viewer.online();
+    const flooder = await r.viewer(daemon.hub);
+    await flooder.online();
     await daemon.nextOpen();
+    const quiet = await r.viewer(daemon.hub);
+    await quiet.online();
+    const { conn: quietConn } = await daemon.nextOpen();
     pause(daemon.ws);
-    const chunk = Buffer.alloc(256 * 1024, 7);
-    let offline = false;
-    const watch = viewer.nextStatus(15_000).then((code) => {
-      offline = code === "relay.hub_offline";
+    const chunk = Buffer.alloc(64 * 1024, 7); // under the 65,600-byte message limit
+    let cut: number | undefined;
+    void flooder.closed.then((c) => {
+      cut = c.code;
     });
-    for (let i = 0; i < 400 && !offline; i++) {
-      viewer.send(chunk);
+    for (let i = 0; i < 400 && cut === undefined; i++) {
+      flooder.send(chunk);
       await sleep(2);
     }
-    await watch;
-    expect(offline).toBe(true);
-    expect(r.relay.stats().hubs).toBe(0);
+    await until(() => cut !== undefined, 15_000);
+    expect(cut).toBe(CLOSE.slowConsumer);
+    expect(r.relay.stats().hubs).toBe(1); // the daemon stays registered
+    expect(r.relay.stats().daemons).toBe(1);
+    expect(r.relay.stats().viewers).toBe(1); // the quiet viewer is still attached
+    (daemon.ws as unknown as { _socket: Socket })._socket.resume();
+    daemon.send(quietConn, Buffer.from("still here"));
+    expect((await quiet.next()).toString()).toBe("still here");
   });
 
   test("per-IP cap: the next socket hears rate_limited with retry_after_ms, then 4008", async () => {

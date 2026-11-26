@@ -2,9 +2,15 @@ import { RelayError } from "./errors.js";
 
 /** Relay limits. Defaults are wire 6.3. */
 export interface RelayLimits {
-  /** Largest WebSocket message a viewer may send, and largest `data` body a daemon may send. */
+  /**
+   * Largest WebSocket message a viewer may send, and largest `data` body a daemon may send. Default 65,600: one
+   * channel message (a frame tag plus one Noise message of at most 65,535 bytes), with a little room.
+   */
   maxMessageBytes: number;
-  /** Bytes queued for one socket before it is closed with `relay.slow_consumer`. */
+  /**
+   * Bytes queued for one socket before it is closed with `relay.slow_consumer`. For a daemon socket, the viewer
+   * whose traffic finds it over this budget is closed instead: the daemon is never dropped for a viewer's traffic.
+   */
   maxBufferedBytes: number;
   maxViewersPerHub: number;
   /** Live sockets, daemons and viewers together. */
@@ -17,7 +23,7 @@ export interface RelayLimits {
 }
 
 export const DEFAULT_LIMITS: Readonly<RelayLimits> = Object.freeze({
-  maxMessageBytes: 1024 * 1024,
+  maxMessageBytes: 65_600,
   maxBufferedBytes: 4 * 1024 * 1024,
   maxViewersPerHub: 64,
   maxConnections: 2000,

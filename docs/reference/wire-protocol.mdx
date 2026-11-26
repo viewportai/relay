@@ -122,7 +122,7 @@ Byte budgets: every result fits in one L3 message (60 KiB). `sessions.list` and 
 than `limit` when the next item would not fit, and set `more: true` whenever items remain after the last one
 returned (`more: false` means the page reached the end). Page on with `before` (the last session's id) or
 `after_seq` (the last event's seq). A single event never exceeds the budget: output events are split (section 2)
-and approval actions are truncated (3.8).
+approval actions are truncated (3.8), and large `message` and `tool_call` events are truncated (3.7).
 
 `pair.offer` probes every target it is given (section 5.2), from the local socket as from the CLI, with the same
 3 second budget, a loopback `direct_url` included.
@@ -191,7 +191,9 @@ interface SessionInfo {
   last_seq: number;
   agent_session_id?: string;  // the agent's own id (Claude session id, Codex thread id), for resume
   tenant?: string;            // from session.start
-  pending_approvals: PendingApproval[];
+  pending_approvals: PendingApproval[];   // at most 8, see "Size" below
+  pending_approvals_count?: number;      // present when more than 8 are open
+  attributes_truncated?: true;
   error?: ErrorShape;         // why the session failed, e.g. daemon.interrupted_by_restart
   attributes?: Record<string, unknown>;
 }
@@ -219,6 +221,16 @@ interface RunnerInfo {
 interface PeerInfo { peer_id: string; name?: string; role: "viewer" | "controller"; paired_at: string; last_seen_at?: string }
 ```
 
+Size: an encoded `SessionInfo` is at most 24 KiB, so `session.updated`, `sessions.list` pages and
+`session.subscribe` results always fit. To get there the daemon shapes it, in order: `pending_approvals` keeps at
+most the 8 oldest entries, with `pending_approvals_count` giving the total when there are more; inside
+`SessionInfo`, an entry inlines `action.args` only up to 2 KiB of JCS (otherwise `args: {}` and
+`args_truncated: true`, the digest unchanged) and cuts `reason` to 1024 code points; then `error.message`, `name`
+and `cwd` are cut to 1024 code points; then `attributes` is dropped with `attributes_truncated: true`. If it is still over 24 KiB, the remaining strings
+are cut to 128 code points, `error.details` is dropped, and `pending_approvals` keeps fewer entries (at least one
+while any is open), with `pending_approvals_count` giving the total. The full
+entries reach subscribers as `approval_requested` events (3.7 rules) and through `approval.get`.
+
 Invariants: `pending_approvals` is non-empty if and only if `status` is `waiting_approval`. `last_seq` never
 decreases for a session, across `session.updated` pushes, `sessions.list` and `session.subscribe` results alike, so
 a viewer keeps the copy with the higher `last_seq` (on a tie, the later one received).
@@ -242,6 +254,29 @@ session's events convert to a trajectory without renaming.
 | `approval_resolved` | `approval_id`, `decision: "allow" \| "deny"`, `resolved_by`, `reason?`, `actor?` | `resolved_by`: `peer:<peer_id>`, `local`, `handler`, `timeout`, `session_ended`. `actor` echoes the responder's claim |
 | `exit` | `exit_code: number \| null`, `signal: string \| null` | Last event before the terminal `status` |
 | `error` | `error: { code, message, details? }` | Runner errors. The session may continue |
+
+Large events: any `event` push other than `output` whose encoding exceeds 48 KiB is shortened, field by field in a
+fixed order, until it fits:
+
+1. The type's bulk fields: `message.content`; `tool_call.result`, then `tool_call.args`. A string keeps its longest
+   code-point prefix that fits; `args` becomes `{}` and a non-string `result` becomes `null`.
+2. If it still does not fit, every other string anywhere in the event body except `type`, ids (`*_id`), `status`,
+   `previous`, `decision`, `resolved_by`, `role`, `stream` and digests is cut to its first 1024 code points, in
+   JCS key order, depth first. Examples: `error.message`, `reason`, `tool_name`.
+3. If it still does not fit, every object or array left under `args`, `result`, `error.details` and `action.args`
+   becomes `{}` (or `[]`).
+
+4. If it still does not fit (unbounded ids such as a runner's `call_id`), the remaining strings that step 2 skipped,
+   ids included, are cut to 128 code points, except `type`, `status`, `previous`, `decision`, `role`, `stream`
+   and digests.
+
+After step 4 every event fits, because what remains is bounded. Each shortened field is listed in
+`truncated_digests` under its dotted path (`content`, `result`, `args`, `error.message`, `reason`, ...), with the
+digest of the JCS (RFC 8785) encoding of the original value (the `action_digest` form, 3.8), and the event carries
+`truncated: true`. The rule is deterministic, so the
+live push and `session.events` deliver identical events. Viewers show the field as truncated with its digest. A
+chunked fetch of the full field is planned for v1.1; until then the full value exists only in the daemon's store.
+`output` events are split instead (section 2), and approval args are handled in 3.8.
 
 ### 3.8 Approvals
 
@@ -479,8 +514,12 @@ is dead; the viewer starts a fresh handshake after the next `relay.hub_online`.
 
 - Relay tokens are operator credentials: they decide who may use the relay at all. They never grant access to a
   daemon. A relay may hold separate token lists for daemons and viewers.
-- Defaults: 1 MiB per WebSocket message, 4 MiB buffered per connection (then close `relay.slow_consumer`),
-  64 viewers per hub, 2000 connections total, 50 per IP, 120 upgrades per minute per IP, ping every 30 s.
+- Defaults: 65,600 bytes per WebSocket message (one channel message: a tag plus one Noise message), 4 MiB buffered
+  per connection (then close `relay.slow_consumer`), 64 viewers per hub, 2000 connections total, 50 per IP, 120
+  upgrades per minute per IP, ping every 30 s.
+- A daemon socket carries every viewer of its hub, so the relay never closes it for a viewer's traffic: a viewer
+  whose message finds or leaves the daemon socket over its buffer budget is closed with `relay.slow_consumer`
+  instead.
 - The relay does not inspect `data` bodies beyond length.
 
 ### 6.4 Close codes

@@ -114,8 +114,8 @@ describe("token auth forms (wire 6.1)", () => {
     const daemon = await r.daemon({ token: TOKEN });
     await connectViewer(r.url, daemon.hub);
     expect(seen).toEqual([
-      { role: "daemon", token: TOKEN, ip: "127.0.0.1" },
-      { role: "viewer", token: undefined, hub: daemon.hub, ip: "127.0.0.1" },
+      { role: "daemon", token: TOKEN, ip: "127.0.0.1", forwarded: false },
+      { role: "viewer", token: undefined, hub: daemon.hub, ip: "127.0.0.1", forwarded: false },
     ]);
   });
 });
@@ -182,6 +182,23 @@ describe("tokenAdmission and openAdmission", () => {
     await expect(relay.listen({ host: "0.0.0.0", port: 0 })).rejects.toThrow(/only listens on loopback/);
     await relay.close();
     expect(() => createRelay({ admission: open, trustedProxies: ["10.0.0.1"] })).toThrow(/trustedProxies/);
+  });
+
+  test("openAdmission refuses proxied requests: X-Forwarded-For or Forwarded (final review L5)", async () => {
+    const open = openAdmission();
+    expect(await open({ role: "viewer", token: undefined, ip: "127.0.0.1", forwarded: true })).toEqual({
+      ok: false,
+      code: "relay.forbidden",
+    });
+    r = await testRelay();
+    const hub = daemonKey().hub;
+    const proxies: Record<string, string>[] = [{ "x-forwarded-for": "203.0.113.9" }, { forwarded: "for=203.0.113.9" }];
+    for (const headers of proxies) {
+      const proxied = raw(`${r.url}/v1/viewer?hub=${hub}`, { headers });
+      expect((await proxied.closed).code).toBe(CLOSE.forbidden);
+    }
+    const direct = await r.viewer(hub);
+    expect(direct).toBeDefined();
   });
 
   test("listening off loopback needs publicUrl", async () => {

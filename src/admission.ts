@@ -11,6 +11,8 @@ export interface AdmissionRequest {
   hub?: string;
   /** Client IP (trusted proxies applied). */
   ip: string;
+  /** The upgrade carried `X-Forwarded-For` or `Forwarded`: a proxy may sit in front, so `ip` can be the proxy's. */
+  forwarded?: boolean;
 }
 
 export type AdmissionResult =
@@ -66,10 +68,14 @@ export function tokenAdmission(options: TokenAdmissionOptions = {}): Admission {
   };
 }
 
-/** Admits anyone from a loopback address. For tests and local development; the relay refuses it off loopback. */
+/**
+ * Admits anyone from a loopback address. For tests and local development; the relay refuses it off loopback.
+ * Behind a reverse proxy on the same host every request comes from loopback, so a request carrying
+ * `X-Forwarded-For` or `Forwarded` is refused (`relay.forbidden`): put a proxied relay behind `tokenAdmission()`.
+ */
 export function openAdmission(): Admission {
-  const admission: Admission = async ({ ip }) =>
-    isLoopbackIp(ip) ? { ok: true, principal: "open" } : { ok: false, code: "relay.forbidden" };
+  const admission: Admission = async ({ ip, forwarded }) =>
+    isLoopbackIp(ip) && !forwarded ? { ok: true, principal: "open" } : { ok: false, code: "relay.forbidden" };
   Object.defineProperty(admission, OPEN, { value: true });
   return admission;
 }
