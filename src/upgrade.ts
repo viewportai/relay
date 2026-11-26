@@ -5,7 +5,7 @@ import type { Admission, AdmissionResult, Role } from "./admission.js";
 import { CLOSE, CLOSE_REASON } from "./errors.js";
 import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
 import { HUB_ID } from "./register.js";
-import { isTokenChars, resolveClientIp } from "./security.js";
+import { isTokenChars, resolveClientIp, sha256 } from "./security.js";
 
 export const SUBPROTOCOL = "viewport.relay.v1";
 /** `retry_after_ms` sent when a connection cap (not the upgrade rate) refuses a socket. */
@@ -59,8 +59,10 @@ export interface UpgradeHost {
   ipCount(ip: string): number;
   hubViewerCount(hub: string): number;
   count(metric: string, labels?: Record<string, string>): void;
+  /** Milliseconds a viewer from this IP or token must still wait after being cut (slow consumer, flood), or 0. */
+  backoff(ip: string, identity: string | undefined): number;
   warn(message: string, fields: Record<string, unknown>): void;
-  accept(role: Role, ws: WebSocket, context: { ip: string; hub?: string; principal?: string }): void;
+  accept(role: Role, ws: WebSocket, context: { ip: string; hub?: string; principal?: string; identity?: string }): void;
 }
 
 function rejectHttp(socket: Duplex, status: string, headers: string[] = []): void {
@@ -124,6 +126,14 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
   const auth = parseUpgradeAuth(req.headers.authorization, req.headers["sec-websocket-protocol"]);
   if (!auth.ok) return reject("unauthorized", CLOSE.unauthorized);
 
+  // A viewer cut for flooding or not reading waits, longer after each cut, before it may attach again. Only cuts
+  // count: an honest reconnect after a network blip is never delayed.
+  const identity = auth.token === undefined ? undefined : sha256(auth.token).toString("hex");
+  if (role === "viewer") {
+    const wait = host.backoff(ip, identity);
+    if (wait > 0) return reject("backoff", CLOSE.rateLimited, wait);
+  }
+
   let hub: string | undefined;
   if (role === "viewer") {
     const hubs = url.searchParams.getAll("hub");
@@ -165,6 +175,7 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
       ip,
       ...(hub ? { hub } : {}),
       ...(decision.principal ? { principal: decision.principal } : {}),
+      ...(identity ? { identity } : {}),
     });
   });
 }

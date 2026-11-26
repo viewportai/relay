@@ -87,8 +87,10 @@ describe("limits (wire 6.3)", () => {
     expect(r.relay.stats().hubs).toBe(1); // the daemon is fine
   });
 
+  // These budgets sit above the two-frame floor (131 KB), so the shed cuts the flooder before the 2x hard cap gates
+  // the hub; under the floor the gate holds the flood back instead (see the H-R1 tests).
   test("a viewer that floods a slow daemon socket is cut off with 4013; the daemon and other viewers stay", async () => {
-    r = await testRelay({ limits: { maxBufferedBytes: 64 * 1024 } });
+    r = await testRelay({ limits: { maxBufferedBytes: 512 * 1024 } });
     const daemon = await r.daemon();
     const flooder = await r.viewer(daemon.hub);
     await flooder.online();
@@ -115,6 +117,101 @@ describe("limits (wire 6.3)", () => {
     daemon.send(quietConn, Buffer.from("still here"));
     expect((await quiet.next()).toString()).toBe("still here");
   });
+
+  test("a flooder and an honest viewer share a slow daemon socket: only the flooder is cut (re-review M7)", async () => {
+    r = await testRelay({ limits: { maxBufferedBytes: 512 * 1024 } });
+    const daemon = await r.daemon();
+    const flooder = await r.viewer(daemon.hub);
+    await flooder.online();
+    await daemon.nextOpen();
+    const honest = await r.viewer(daemon.hub);
+    await honest.online();
+    const { conn: honestConn } = await daemon.nextOpen();
+    pause(daemon.ws);
+    let flooderCut: number | undefined;
+    let honestCut: number | undefined;
+    void flooder.closed.then((c) => {
+      flooderCut = c.code;
+    });
+    void honest.closed.then((c) => {
+      honestCut = c.code;
+    });
+    const chunk = Buffer.alloc(64 * 1024, 7);
+    const small = Buffer.alloc(256, 1);
+    // Both send while the daemon reads nothing; the honest viewer keeps sending after the flooder is gone.
+    for (let i = 0; i < 400 && flooderCut === undefined; i++) {
+      flooder.send(chunk);
+      honest.send(small);
+      await sleep(2);
+    }
+    await until(() => flooderCut !== undefined, 15_000);
+    for (let i = 0; i < 20; i++) {
+      honest.send(small);
+      await sleep(5);
+    }
+    await sleep(100);
+    expect(flooderCut).toBe(CLOSE.slowConsumer);
+    expect(honestCut).toBeUndefined();
+    expect(r.relay.stats().viewers).toBe(1);
+    (daemon.ws as unknown as { _socket: Socket })._socket.resume();
+    daemon.send(honestConn, Buffer.from("still here"));
+    expect((await honest.next()).toString()).toBe("still here");
+  });
+
+  // Round 3 M7: after the flooder is cut, its frames still sit in the daemon socket's buffer. They must not make an
+  // honest viewer "heaviest", and no viewer's share may be smaller than two of the largest frames.
+  for (const [label, limits, idle, honestBytes] of [
+    [
+      "a flooder, 14 idle viewers and an honest 8 KiB frame (512 KiB budget)",
+      { maxBufferedBytes: 512 * 1024 },
+      14,
+      8 * 1024,
+    ],
+    [
+      "a flooder, 63 idle viewers and an honest full-size frame (default budget, fair share 64 KiB)",
+      { maxViewersPerHub: 65, maxConnectionsPerIp: 100, upgradesPerMinutePerIp: 1_000 },
+      63,
+      DEFAULT_LIMITS.maxMessageBytes,
+    ],
+  ] as const) {
+    test(`${label}: only the flooder is cut (round 3 M7)`, async () => {
+      r = await testRelay({ limits });
+      const daemon = await r.daemon();
+      const flooder = await r.viewer(daemon.hub);
+      await flooder.online();
+      await daemon.nextOpen();
+      const others = [];
+      for (let i = 0; i < idle + 1; i++) {
+        const v = await r.viewer(daemon.hub);
+        await v.online();
+        others.push({ v, conn: (await daemon.nextOpen()).conn });
+      }
+      const honest = others.at(-1)!;
+      const cuts: number[] = [];
+      for (const { v } of others) void v.closed.then((c) => cuts.push(c.code));
+      let flooderCut: number | undefined;
+      void flooder.closed.then((c) => {
+        flooderCut = c.code;
+      });
+      pause(daemon.ws);
+      const chunk = Buffer.alloc(64 * 1024, 7);
+      for (let i = 0; i < 2_000 && flooderCut === undefined; i++) {
+        flooder.send(chunk);
+        if (i % 8 === 7) await sleep(1);
+      }
+      await until(() => flooderCut !== undefined, 20_000);
+      expect(flooderCut).toBe(CLOSE.slowConsumer);
+      // The flooder's bytes are still buffered (the daemon reads nothing). The honest viewer sends now.
+      honest.v.send(Buffer.alloc(honestBytes, 1));
+      honest.v.send(Buffer.alloc(256, 2));
+      await sleep(200);
+      expect(cuts).toEqual([]);
+      expect(r.relay.stats().viewers).toBe(idle + 1);
+      (daemon.ws as unknown as { _socket: Socket })._socket.resume();
+      daemon.send(honest.conn, Buffer.from("still here"));
+      expect((await honest.v.next()).toString()).toBe("still here");
+    }, 30_000);
+  }
 
   test("per-IP cap: the next socket hears rate_limited with retry_after_ms, then 4008", async () => {
     r = await testRelay({ limits: { maxConnectionsPerIp: 2 } });

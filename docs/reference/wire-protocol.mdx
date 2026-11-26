@@ -73,7 +73,7 @@ A connection has one role, fixed when it is authenticated.
 |---|---|---|
 | `viewer` | Peers paired with `--role viewer` | `hello`, `sessions.list`, `session.subscribe`, `session.unsubscribe`, `session.events`, `approval.get`, `peer.leave`, `ping` |
 | `controller` | Peers paired with `--role controller` (default) | Everything a viewer may, plus `session.start`, `session.input`, `session.resize`, `session.interrupt`, `session.stop`, `approval.respond` |
-| `owner` | The local token only | Everything a controller may except `approval.respond` and `peer.leave`, plus `pair.offer`, `peers.list`, `peers.revoke` |
+| `owner` | The local token only | Everything a controller may except `approval.respond` and `peer.leave`, plus `pair.offer`, `pair.confirm`, `peers.list`, `peers.revoke` |
 
 A request outside the role fails with `daemon.forbidden`. The connection stays open.
 
@@ -97,7 +97,8 @@ whose keys children cannot read (section 7). `peer.leave` is for peers only, sin
 | `session.stop` | `session_id`, `grace_ms?` (default 2000) | `{ session: SessionInfo }` once stopped | controller |
 | `approval.respond` | `approval_id`, `decision: "allow" \| "deny"`, `reason?`, `updated_input?`, `actor?`, `action_digest?` | `{ approval_id, decision, resolved_by }` | controller |
 | `approval.get` | `approval_id`, `offset?` (bytes, default 0) | `{ approval_id, action_digest, total_bytes, offset, chunk_b64, more }`: the full action, in chunks (3.8) | viewer |
-| `pair.offer` | `role?` (default `controller`), `ttl_ms?` (default 600000, 30000 to 3600000), `relay_url?`, `direct_url?`, `name?` | `{ offer_id, link, expires_at }` | owner |
+| `pair.offer` | `role?` (default `controller`), `ttl_ms?` (default 600000, 30000 to 3600000), `relay_url?`, `direct_url?`, `name?`, `watch?`, `confirm?` | `{ offer_id, link, expires_at }` | owner |
+| `pair.confirm` | `offer_id`, `peer_id`, `confirmed: boolean` | `{}`; fails with `daemon.pair_offer_invalid` when this connection has no such question open | owner |
 | `peers.list` | none | `{ peers: PeerInfo[] }` | owner |
 | `peers.revoke` | `peer_id` | `{}` and every open channel of that peer is closed | owner |
 | `peer.leave` | none | `{}`, then the daemon removes the caller's own peer and closes all of its channels, this one included | viewer |
@@ -125,7 +126,10 @@ returned (`more: false` means the page reached the end). Page on with `before` (
 approval actions are truncated (3.8), and large `message` and `tool_call` events are truncated (3.7).
 
 `pair.offer` probes every target it is given (section 5.2), from the local socket as from the CLI, with the same
-3 second budget, a loopback `direct_url` included.
+3 second budget, a loopback `direct_url` included. `watch: true` asks for a `pair.paired` push on this connection
+when the offer is redeemed. `confirm: true` (implies `watch`) makes this connection the operator of `--confirm`
+(5.3): the daemon pushes `pair.pending` and holds the viewer until this connection answers with `pair.confirm`; a
+closed connection counts as a refusal. Both are how the CLI's `pair` works over the local socket.
 
 Retries (at-least-once delivery): a viewer that loses its channel cannot know whether a request ran, so requests
 are safe to repeat. `session.start` with an `idempotency_key` returns the same session. `approval.respond` that
@@ -148,6 +152,8 @@ fork it twice. Events persist before they are sent, so a reconnecting viewer rep
 { "type": "session.lagged", "session_id": "ses_01...", "skipped_from_seq": 132, "resume_from_seq": 190 }
 { "type": "session.updated", "session": { "...": "SessionInfo" } }
 { "type": "bye", "reason": { "code": "daemon.shutting_down", "message": "..." } }
+{ "type": "pair.pending", "offer_id": "off_01...", "peer_id": "vpp_...", "daemon_id": "vpd_...", "role": "controller", "name": "Console", "deadline": "2026-11-25T10:39:00.000Z" }
+{ "type": "pair.paired", "offer_id": "off_01...", "peer": { "...": "PeerInfo" } }
 ```
 
 - `event` is sent only for sessions the connection subscribed to.
@@ -155,6 +161,8 @@ fork it twice. Events persist before they are sent, so a reconnecting viewer rep
 - `session.updated` is sent to every authenticated connection whenever a session is created, changes status, or its `pending_approvals` change, so
   a session list stays live without subscribing to every stream.
 - `bye` precedes a deliberate close.
+- `pair.pending` and `pair.paired` go only to the local connection that made the offer with `confirm` or `watch`
+  (3.3). Viewers ignore push types they do not know (section 9).
 
 ### 3.5 Session stream and replay
 
@@ -436,7 +444,8 @@ Optional confirmation compares full fingerprints, never a short code. The viewer
 `daemon_id` of `k`; the daemon shows the `peer_id` it received and its own `daemon_id`. All 26 characters of each
 must match. Both sides show the 26 characters in groups of 4 and the operator confirms each group, because
 someone who substituted the link learns the viewer's `peer_id` and can grind a key that matches a prefix (8
-characters take about 2^40 tries). `viewport-daemon pair --confirm` asks the operator to compare before the peer is stored. The daemon asks when the
+characters take about 2^40 tries). `viewport-daemon pair --confirm` asks the operator to compare before the peer is stored
+(over the local socket: `pair.offer` with `confirm`, then `pair.pending` and `pair.confirm`, 3.3). The daemon asks when the
 viewer's first transport message decrypts (step 5) and holds that message, so the viewer's first request (usually
 `hello`) gets no result while the operator decides. The viewer shows "waiting for the operator" from message 2
 until that result. The operator has 120 seconds, or until the offer expires if that is sooner. A refusal or a
@@ -517,9 +526,15 @@ is dead; the viewer starts a fresh handshake after the next `relay.hub_online`.
 - Defaults: 65,600 bytes per WebSocket message (one channel message: a tag plus one Noise message), 4 MiB buffered
   per connection (then close `relay.slow_consumer`), 64 viewers per hub, 2000 connections total, 50 per IP, 120
   upgrades per minute per IP, ping every 30 s.
-- A daemon socket carries every viewer of its hub, so the relay never closes it for a viewer's traffic: a viewer
-  whose message finds or leaves the daemon socket over its buffer budget is closed with `relay.slow_consumer`
-  instead.
+- A daemon socket carries every viewer of its hub, so the relay does not close it for one viewer's traffic: a
+  viewer whose message finds or leaves the daemon socket over its buffer budget is closed with `relay.slow_consumer`
+  instead. The daemon socket also has a hard cap that counts every buffered byte, cut viewers' included: past twice
+  the budget the relay stops reading the hub's viewers and holds their messages, in order, until the socket drains
+  below the budget. A daemon socket past four times the budget, or held over the budget for longer than 30 s, is
+  closed with `relay.slow_consumer`: a daemon that stops reading loses its hub rather than grow the relay.
+- A viewer closed with `relay.slow_consumer` waits before attaching again: its IP's next upgrades are refused with
+  `relay.rate_limited` and a `retry_after_ms` that doubles with each further cut (2 s up to 5 min). Its token is held
+  back the same way after its third cut. Reconnects without a cut are never delayed.
 - The relay does not inspect `data` bodies beyond length.
 
 ### 6.4 Close codes

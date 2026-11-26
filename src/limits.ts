@@ -101,3 +101,81 @@ export class FixedWindowRateLimiter {
     return this.buckets.size;
   }
 }
+
+export interface BackoffOptions {
+  /** Retry delay after the first cut; it doubles with each further cut. Default 2 s. */
+  baseMs: number;
+  /** Largest retry delay. Default 5 min. */
+  maxMs: number;
+  /** An offender is forgotten this long after its block ends. Default 10 min. */
+  ttlMs: number;
+  /** Offenders remembered at once; the least recently cut are evicted first. Default 10,000. */
+  maxEntries: number;
+  /** Cuts forgiven before the delay starts. Default 0; tokens get 2, since one token may be shared by many viewers. */
+  graceStrikes: number;
+}
+
+export const DEFAULT_BACKOFF: Readonly<BackoffOptions> = Object.freeze({
+  baseMs: 2_000,
+  maxMs: 5 * 60_000,
+  ttlMs: 10 * 60_000,
+  maxEntries: 10_000,
+  graceStrikes: 0,
+});
+
+interface Offense {
+  strikes: number;
+  blockedUntil: number;
+}
+
+/**
+ * Recent offenders (sockets cut for flooding or not reading), keyed by IP or hashed token. Each cut doubles the time
+ * the key's next upgrades are refused. Bounded: least recently cut keys are evicted past `maxEntries`, and a key
+ * expires `ttlMs` after its block ends, so a clean reconnect after that starts from zero.
+ */
+export class OffenderTable {
+  private readonly entries = new Map<string, Offense>();
+  readonly options: BackoffOptions;
+
+  constructor(options: Partial<BackoffOptions> = {}) {
+    this.options = { ...DEFAULT_BACKOFF, ...options };
+  }
+
+  get size(): number {
+    return this.entries.size;
+  }
+
+  /** Record a cut; returns the delay now imposed on the key. */
+  strike(key: string, now: number): number {
+    const previous = this.live(key, now);
+    const strikes = (previous?.strikes ?? 0) + 1;
+    const { baseMs, maxMs, maxEntries, graceStrikes } = this.options;
+    const counted = strikes - graceStrikes;
+    const delay = counted <= 0 ? 0 : Math.min(maxMs, baseMs * 2 ** Math.min(counted - 1, 30));
+    this.entries.delete(key);
+    this.entries.set(key, { strikes, blockedUntil: now + delay });
+    while (this.entries.size > maxEntries) this.entries.delete(this.entries.keys().next().value!);
+    return delay;
+  }
+
+  /** Milliseconds the key must still wait, or 0. */
+  retryAfter(key: string, now: number): number {
+    const entry = this.live(key, now);
+    return entry ? Math.max(0, entry.blockedUntil - now) : 0;
+  }
+
+  /** Drop expired keys (called from the heartbeat). */
+  sweep(now: number): void {
+    for (const [key, entry] of this.entries)
+      if (now >= entry.blockedUntil + this.options.ttlMs) this.entries.delete(key);
+  }
+
+  private live(key: string, now: number): Offense | undefined {
+    const entry = this.entries.get(key);
+    if (entry && now >= entry.blockedUntil + this.options.ttlMs) {
+      this.entries.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+}

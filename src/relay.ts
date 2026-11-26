@@ -17,7 +17,13 @@ import {
   OP,
 } from "./frames.js";
 import { createHttpHandler } from "./http.js";
-import { FixedWindowRateLimiter, type RelayLimits, resolveLimits } from "./limits.js";
+import {
+  type BackoffOptions,
+  FixedWindowRateLimiter,
+  OffenderTable,
+  type RelayLimits,
+  resolveLimits,
+} from "./limits.js";
 import { type Challenge, createChallenge, relayOrigin, verifyRegister } from "./register.js";
 import { isLoopbackHost, sha256, trustedProxyMatcher } from "./security.js";
 import { handleUpgrade, SUBPROTOCOL } from "./upgrade.js";
@@ -51,6 +57,13 @@ export interface RelayOptions {
   name?: string;
   logger?: Logger;
   clock?: Clock;
+  /** How viewers cut for flooding or not reading are refused (4008) before they may attach again. */
+  backoff?: Partial<BackoffOptions>;
+  /**
+   * How long a daemon socket may stay over twice its buffer budget (viewer traffic held back) before it is closed
+   * with `relay.slow_consumer`. Default 30 s.
+   */
+  slowDaemonMs?: number;
 }
 
 export interface ListenOptions {
@@ -96,6 +109,15 @@ interface ViewerSession extends Session {
   ipHash: string;
   /** The conn id on the hub's current daemon socket, while online. */
   conn: number | undefined;
+  /** Bytes of this viewer's frames written to the daemon socket and not yet flushed: its share of the buffer. */
+  queued: number;
+  /** Set once this viewer is cut: its frames still flushing are subtracted from that daemon's `retired`. */
+  retiredOn: DaemonSession | undefined;
+  /** SHA-256 of the viewer's relay token, when it gave one: backoff applies to the token as well as the IP. */
+  identity: string | undefined;
+  /** Messages read while the daemon socket was gated, sent in order once it drains. */
+  held: Buffer[];
+  heldBytes: number;
 }
 
 interface DaemonSession extends Session {
@@ -106,6 +128,11 @@ interface DaemonSession extends Session {
   name: string | undefined;
   nextConn: number;
   conns: Map<number, ViewerSession>;
+  /** Bytes still in this socket's buffer from viewers already cut off: nobody owns them, so they never count. */
+  retired: number;
+  /** When the socket went over its hard cap and viewer traffic stopped being forwarded to it. */
+  gatedSince: number | undefined;
+  gateTimer: NodeJS.Timeout | undefined;
 }
 
 interface Hub {
@@ -113,6 +140,10 @@ interface Hub {
   daemon: DaemonSession | undefined;
   viewers: Set<ViewerSession>;
 }
+
+/** How often a gated daemon socket is checked for draining. */
+const GATE_POLL_MS = 25;
+const DEFAULT_SLOW_DAEMON_MS = 30_000;
 
 const silent: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const status = (code: string) => JSON.stringify({ type: "status", code });
@@ -131,6 +162,9 @@ class RelayServer implements Relay {
   private readonly clock: Clock;
   private readonly isTrustedProxy: (ip: string) => boolean;
   private readonly limiter: FixedWindowRateLimiter;
+  private readonly ipOffenders: OffenderTable;
+  private readonly tokenOffenders: OffenderTable;
+  private readonly slowDaemonMs: number;
   private readonly wss: Record<Role, WebSocketServer>;
   private readonly hubs = new Map<string, Hub>();
   private readonly sessions = new Set<DaemonSession | ViewerSession>();
@@ -160,6 +194,13 @@ class RelayServer implements Relay {
     this.isTrustedProxy = trustedProxyMatcher(proxies);
     if (options.publicUrl !== undefined) this.publicOrigin = relayOrigin(options.publicUrl);
     this.limiter = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
+    this.ipOffenders = new OffenderTable(options.backoff);
+    // One token may be shared by many honest viewers: it is held back only after repeated cuts.
+    this.tokenOffenders = new OffenderTable({ graceStrikes: 2, ...options.backoff });
+    this.slowDaemonMs = options.slowDaemonMs ?? DEFAULT_SLOW_DAEMON_MS;
+    if (!Number.isSafeInteger(this.slowDaemonMs) || this.slowDaemonMs < 1) {
+      throw new RelayError("relay.invalid_config", "slowDaemonMs must be a positive integer.");
+    }
     const common = { noServer: true, perMessageDeflate: false, clientTracking: false } as const;
     const handleProtocols = (protocols: Set<string>) => (protocols.has(SUBPROTOCOL) ? SUBPROTOCOL : false);
     this.wss = {
@@ -240,9 +281,20 @@ class RelayServer implements Relay {
         ipCount: (ip) => this.perIp.get(ip) ?? 0,
         hubViewerCount: (hub) => this.hubs.get(hub)?.viewers.size ?? 0,
         count: (metric, labels) => this.count(metric, labels),
+        backoff: (ip, identity) => {
+          const now = this.clock.now();
+          const wait = Math.max(
+            this.ipOffenders.retryAfter(ip, now),
+            identity === undefined ? 0 : this.tokenOffenders.retryAfter(identity, now),
+          );
+          if (wait > 0) this.count("relay_backoffs_total");
+          return wait;
+        },
         warn: (message, fields) => this.logger.warn(message, fields),
         accept: (role, ws, context) =>
-          role === "daemon" ? this.acceptDaemon(ws, context.ip) : this.acceptViewer(ws, context.ip, context.hub!),
+          role === "daemon"
+            ? this.acceptDaemon(ws, context.ip)
+            : this.acceptViewer(ws, context.ip, context.hub!, context.identity),
       },
       req,
       socket,
@@ -332,7 +384,10 @@ class RelayServer implements Relay {
         s.ws.terminate();
       }
     }
-    this.limiter.sweep(this.clock.now());
+    const now = this.clock.now();
+    this.limiter.sweep(now);
+    this.ipOffenders.sweep(now);
+    this.tokenOffenders.sweep(now);
   }
 
   private hub(id: string): Hub {
@@ -369,6 +424,9 @@ class RelayServer implements Relay {
       name: undefined,
       nextConn: 1,
       conns: new Map(),
+      retired: 0,
+      gatedSince: undefined,
+      gateTimer: undefined,
     };
     this.track(session);
     session.timer = setTimeout(() => this.failRegister(session, "timeout"), this.limits.registerTimeoutMs);
@@ -442,6 +500,7 @@ class RelayServer implements Relay {
     if (previous) {
       // Same key proved again (a daemon restart): the old socket goes, its viewers' channels are dead.
       this.count("relay_registrations_total", { result: "replaced" });
+      this.ungate(previous, false);
       previous.hub = undefined;
       previous.conns.clear();
       this.release(previous);
@@ -464,6 +523,7 @@ class RelayServer implements Relay {
   /** Daemon socket gone (closed, errored, slow, replaced). Viewers stay attached and hear `hub_offline`. */
   private dropDaemon(session: DaemonSession, code?: number): void {
     const hub = session.hub;
+    this.ungate(session, false);
     session.hub = undefined;
     session.conns.clear();
     this.release(session);
@@ -492,12 +552,14 @@ class RelayServer implements Relay {
       binary: true,
     });
     viewer.ws.send(status("relay.hub_online"));
-    if (this.overBuffered(daemon)) this.dropViewer(viewer, CLOSE.slowConsumer, true);
+    if (daemon.gatedSince !== undefined) viewer.ws.pause();
+    this.shed(daemon);
+    this.checkPressure(daemon);
   }
 
   // ── viewers (wire 6.2) ─────────────────────────────────────────────────────
 
-  private acceptViewer(ws: WebSocket, ip: string, hubId: string): void {
+  private acceptViewer(ws: WebSocket, ip: string, hubId: string, identity: string | undefined): void {
     const hub = this.hub(hubId);
     const session: ViewerSession = {
       kind: "viewer",
@@ -510,6 +572,11 @@ class RelayServer implements Relay {
       // correlate a viewer across hubs (wire 6.1 `open`).
       ipHash: createHmac("sha256", this.ipSalt).update(hubId).update("\0").update(ip).digest("hex"),
       conn: undefined,
+      queued: 0,
+      retiredOn: undefined,
+      identity,
+      held: [],
+      heldBytes: 0,
     };
     this.track(session);
     hub.viewers.add(session);
@@ -525,13 +592,126 @@ class RelayServer implements Relay {
     if (!isBinary) return this.dropViewer(session, CLOSE.unsupportedData, true);
     const daemon = session.hub.daemon;
     if (session.conn === undefined || !daemon) return this.count("relay_dropped_frames_total", { reason: "offline" });
+    if (daemon.gatedSince !== undefined || session.held.length > 0) return this.hold(daemon, session, data);
+    this.forward(daemon, session, data);
+  }
+
+  private forward(daemon: DaemonSession, session: ViewerSession, data: Buffer): void {
+    if (session.conn === undefined) return;
     this.count("relay_frames_total", { direction: "to_daemon" });
     this.count("relay_bytes_total", { direction: "to_daemon" }, data.byteLength);
-    // The daemon socket is shared by every viewer of the hub: one viewer must not get it dropped. A viewer whose
-    // traffic finds (or leaves) it over its buffer budget is the one cut off, with relay.slow_consumer.
-    if (this.overBuffered(daemon)) return this.dropViewer(session, CLOSE.slowConsumer, true);
-    daemon.ws.send(encodeFrame(OP.data, session.conn, data), { binary: true });
-    if (this.overBuffered(daemon)) this.dropViewer(session, CLOSE.slowConsumer, true);
+    // The daemon socket is shared by every viewer of the hub: one viewer must not get it dropped, and one viewer's
+    // flood must not get the others dropped. Over budget, the viewer holding the largest share is cut off.
+    if (this.shed(daemon) === session) return;
+    const frame = encodeFrame(OP.data, session.conn, data);
+    session.queued += frame.byteLength;
+    daemon.ws.send(frame, { binary: true }, () => {
+      session.queued -= frame.byteLength;
+      if (session.retiredOn) session.retiredOn.retired -= frame.byteLength;
+      if (daemon.gatedSince !== undefined) this.checkPressure(daemon);
+    });
+    this.shed(daemon);
+    this.checkPressure(daemon);
+  }
+
+  /**
+   * A message read while the daemon socket is gated (its read side is paused, but ws may still deliver what it had
+   * already parsed). Kept in order for the drain; a viewer holding more than two of the largest messages is cut.
+   */
+  private hold(daemon: DaemonSession, session: ViewerSession, data: Buffer): void {
+    session.held.push(data);
+    session.heldBytes += data.byteLength;
+    if (session.heldBytes > 2 * this.limits.maxMessageBytes) {
+      this.count("relay_dropped_frames_total", { reason: "held_overflow" });
+      this.dropViewer(session, CLOSE.slowConsumer, true);
+      return;
+    }
+    if (daemon.gatedSince === undefined) this.flushHeld(daemon);
+  }
+
+  /**
+   * Hard cap on a daemon socket's buffer, cut viewers' bytes (`retired`) included: past twice the budget, or while
+   * `retired` alone exceeds the budget, no viewer frame is forwarded and every viewer socket of the hub stops being
+   * read (gated). Below the budget again, forwarding resumes. Past four times the budget, or gated for longer than
+   * `slowDaemonMs`, the daemon socket is closed with relay.slow_consumer: the relay sheds the hub rather than grow.
+   */
+  private checkPressure(daemon: DaemonSession): void {
+    if (daemon.done || !daemon.hub) return;
+    const budget = this.limits.maxBufferedBytes;
+    const total = daemon.ws.bufferedAmount;
+    const now = this.clock.now();
+    if (
+      total > 4 * budget ||
+      (daemon.gatedSince !== undefined && now - daemon.gatedSince >= this.slowDaemonMs && total > budget)
+    ) {
+      this.count("relay_slow_daemons_total");
+      this.logger.warn("daemon_slow_consumer", { hub: daemon.hub.id, buffered: total, retired: daemon.retired });
+      this.dropDaemon(daemon, CLOSE.slowConsumer);
+      return;
+    }
+    if (daemon.gatedSince === undefined) {
+      if (total <= 2 * budget && daemon.retired <= budget) return;
+      daemon.gatedSince = now;
+      this.count("relay_gated_total");
+      for (const viewer of daemon.conns.values()) viewer.ws.pause();
+      daemon.gateTimer = setInterval(() => this.checkPressure(daemon), GATE_POLL_MS);
+      daemon.gateTimer.unref();
+      return;
+    }
+    if (total <= budget && daemon.retired <= budget) this.ungate(daemon, true);
+  }
+
+  /** Lift the gate: flush held messages in order (when `flush`), then read the viewers again. */
+  private ungate(daemon: DaemonSession, flush: boolean): void {
+    if (daemon.gatedSince === undefined) return;
+    daemon.gatedSince = undefined;
+    clearInterval(daemon.gateTimer);
+    daemon.gateTimer = undefined;
+    const hub = daemon.hub;
+    if (!hub) return;
+    if (!flush) {
+      for (const viewer of hub.viewers) {
+        viewer.held = [];
+        viewer.heldBytes = 0;
+        viewer.ws.resume();
+      }
+      return;
+    }
+    this.flushHeld(daemon);
+  }
+
+  private flushHeld(daemon: DaemonSession): void {
+    const hub = daemon.hub;
+    if (!hub) return;
+    for (const viewer of [...hub.viewers]) {
+      while (viewer.held.length > 0 && daemon.gatedSince === undefined && !viewer.done && hub.daemon === daemon) {
+        const data = viewer.held.shift()!;
+        viewer.heldBytes -= data.byteLength;
+        this.forward(daemon, viewer, data);
+      }
+    }
+    if (daemon.gatedSince !== undefined || hub.daemon !== daemon) return;
+    for (const viewer of hub.viewers) if (viewer.ws.isPaused) viewer.ws.resume();
+  }
+
+  /**
+   * When the daemon socket is over its buffer budget, close the viewer whose unflushed frames take the largest
+   * share of it, with relay.slow_consumer, and return it. Bytes of viewers already cut (`retired`) still sit in the
+   * buffer until it drains but belong to nobody, so they never count against the viewers left. A viewer at or under
+   * its fair share (the budget split evenly across the daemon's viewers, and never less than two of the largest
+   * frames) is never cut: then nothing is, and the honest viewers keep sending, so the owned part of the buffer
+   * stays within the budget plus one floor per viewer.
+   */
+  private shed(daemon: DaemonSession): ViewerSession | undefined {
+    const owned = daemon.ws.bufferedAmount - Math.max(0, daemon.retired);
+    if (owned <= this.limits.maxBufferedBytes || daemon.conns.size === 0) return undefined;
+    let heaviest: ViewerSession | undefined;
+    for (const viewer of daemon.conns.values()) if (!heaviest || viewer.queued > heaviest.queued) heaviest = viewer;
+    const floor = 2 * (this.limits.maxMessageBytes + FRAME_HEADER_BYTES);
+    const fair = Math.max(this.limits.maxBufferedBytes / daemon.conns.size, floor);
+    if (!heaviest || heaviest.queued <= fair) return undefined;
+    this.dropViewer(heaviest, CLOSE.slowConsumer, true);
+    return heaviest;
   }
 
   private detachViewer(viewer: ViewerSession): void {
@@ -547,14 +727,29 @@ class RelayServer implements Relay {
   private dropViewer(viewer: ViewerSession, code: number, closeSocket = false): void {
     if (viewer.done) return;
     viewer.done = true;
+    viewer.held = [];
+    viewer.heldBytes = 0;
+    if (closeSocket && code === CLOSE.slowConsumer) this.strike(viewer);
     this.detachViewer(viewer);
     const daemon = viewer.hub.daemon;
     if (viewer.conn !== undefined && daemon && daemon.conns.get(viewer.conn) === viewer) {
       daemon.conns.delete(viewer.conn);
+      // Its frames still in the daemon socket's buffer are retired: they drain, but count against nobody.
+      daemon.retired += viewer.queued;
+      viewer.retiredOn = daemon;
       daemon.ws.send(encodeFrame(OP.close, viewer.conn, encodeCloseBody(closeCodeForDaemon(code))), { binary: true });
     }
     viewer.conn = undefined;
     if (closeSocket) this.closeSocket(viewer, code);
+  }
+
+  /** A viewer cut for flooding or not reading: its IP, and its token after repeated cuts, wait before reattaching. */
+  private strike(viewer: ViewerSession): void {
+    const now = this.clock.now();
+    this.count("relay_cuts_total", { reason: "slow_consumer" });
+    const delay = this.ipOffenders.strike(viewer.ip, now);
+    if (viewer.identity !== undefined) this.tokenOffenders.strike(viewer.identity, now);
+    this.logger.info("viewer_cut", { hub: viewer.hub.id, ip: viewer.ip, retry_after_ms: delay });
   }
 
   // ── metrics ────────────────────────────────────────────────────────────────
@@ -562,6 +757,13 @@ class RelayServer implements Relay {
   private count(metric: string, labels: Record<string, string> = {}, by = 1): void {
     const key = `${metric}${labelText(labels)}`;
     this.counters.set(key, (this.counters.get(key) ?? 0) + by);
+  }
+
+  /** Bytes buffered on every daemon socket together. */
+  private daemonBufferedBytes(): number {
+    let total = 0;
+    for (const s of this.sessions) if (s.kind === "daemon") total += s.ws.bufferedAmount;
+    return total;
   }
 
   private renderMetrics(): string {
@@ -575,6 +777,11 @@ class RelayServer implements Relay {
       `relay_viewers ${s.viewers}`,
       "# TYPE relay_connections gauge",
       `relay_connections ${s.connections}`,
+      "# TYPE relay_daemon_buffered_bytes gauge",
+      `relay_daemon_buffered_bytes ${this.daemonBufferedBytes()}`,
+      "# TYPE relay_offenders gauge",
+      `relay_offenders{key="ip"} ${this.ipOffenders.size}`,
+      `relay_offenders{key="token"} ${this.tokenOffenders.size}`,
     ];
     const typed = new Set<string>();
     for (const [key, value] of [...this.counters].sort(([a], [b]) => a.localeCompare(b))) {
