@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
@@ -5,11 +6,11 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, test } from "vitest";
 import type { WebSocket } from "ws";
-import { tokenAdmission } from "../src/admission.js";
+import { openAdmission, tokenAdmission } from "../src/admission.js";
 import { CLOSE } from "../src/errors.js";
 import { OffenderTable } from "../src/limits.js";
 import { createRelay } from "../src/relay.js";
-import { connectDaemon, connectViewer, OP, type TestRelay, testRelay } from "../src/testing/index.js";
+import { connectDaemon, connectViewer, decodeCloseBody, OP, type TestRelay, testRelay } from "../src/testing/index.js";
 import { ADMIN_TOKEN, raw, sleep, until } from "./helpers.js";
 
 let r: TestRelay;
@@ -34,9 +35,10 @@ function unwritten(ws: WebSocket): number {
 
 /** The relay's own daemon socket buffer, read off its sessions (independent of any metric). */
 function daemonBuffered(): number {
-  const sessions = (r.relay as unknown as { sessions: Set<{ kind: string; ws: WebSocket }> }).sessions;
+  const sessions = (r.relay as unknown as { sessions: Set<{ kind: string; ws: WebSocket; outboxBytes?: number }> })
+    .sessions;
   let total = 0;
-  for (const s of sessions) if (s.kind === "daemon") total += s.ws.bufferedAmount;
+  for (const s of sessions) if (s.kind === "daemon") total += (s.outboxBytes ?? 0) + s.ws.bufferedAmount;
   return total;
 }
 
@@ -382,11 +384,17 @@ describe("gated hubs over time (round 4 re-review L1-L3)", () => {
       const url = `ws+unix://${sock}:`;
       const daemon = await connectDaemon(url, { token, origin: relay.origin! });
       clients.push(daemon.ws);
-      const sessions = (relay as unknown as { sessions: Set<{ kind: string; ws: WebSocket; gatedSince?: number }> })
-        .sessions;
+      const sessions = (
+        relay as unknown as {
+          sessions: Set<{ kind: string; ws: WebSocket; gatedSince?: number; outboxBytes?: number }>;
+        }
+      ).sessions;
       // The relay's session for the daemon, while the relay still holds it (undefined once shed).
       const relaySide = () => [...sessions].find((x) => x.kind === "daemon");
-      const buffered = () => relaySide()?.ws.bufferedAmount ?? 0;
+      const buffered = () => {
+        const side = relaySide();
+        return side ? (side.outboxBytes ?? 0) + side.ws.bufferedAmount : 0;
+      };
       // Twelve viewers, each under its 131 KB floor, so none is shed and only the hard cap holds them back.
       const viewers = [];
       for (let i = 0; i < 12; i++) {
@@ -423,7 +431,7 @@ describe("gated hubs over time (round 4 re-review L1-L3)", () => {
         // Drain about 80 KiB to the kernel (more than the 64 KiB progress step), still over the budget.
         const level = () => {
           const side = relaySide();
-          return side ? unwritten(side.ws) : 0;
+          return side ? (side.outboxBytes ?? 0) + unwritten(side.ws) : 0;
         };
         const mark = level();
         while (mark - level() < 80 * 1024 && relaySide()) {
@@ -459,6 +467,166 @@ describe("gated hubs over time (round 4 re-review L1-L3)", () => {
       await fs.rm(sock, { force: true });
     }
   }, 60_000);
+
+  // Round 4 re-review (b) MEDIUM: on TLS, the socket's write queue only drops when Node's whole batched write
+  // completes, so a wss daemon draining steadily looked stuck and was shed. A real TLS relay, a daemon reading about
+  // 320 KB/s for over three slow-daemon periods: it must stay connected and get every frame. (Loopback TCP opens the
+  // window in lumps of about 280 KB, every 1.8 s at this rate, so the period is 2.5 s rather than the 10 s default.)
+  test("a wss daemon draining slowly stays connected past slowDaemonMs; every frame arrives", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpr-tls-"));
+    const keyFile = path.join(dir, "key.pem");
+    const certFile = path.join(dir, "cert.pem");
+    execFileSync(
+      "openssl",
+      [
+        "req",
+        "-x509",
+        "-newkey",
+        "rsa:2048",
+        "-nodes",
+        "-keyout",
+        keyFile,
+        "-out",
+        certFile,
+        "-days",
+        "1",
+        "-subj",
+        "/CN=127.0.0.1",
+      ],
+      { stdio: "ignore" },
+    );
+    const budget = 512 * 1024;
+    const relay = createRelay({
+      admission: openAdmission(),
+      limits: { maxBufferedBytes: budget, maxConnectionsPerIp: 100 },
+      slowDaemonMs: 2_500,
+    });
+    const { url, origin } = await relay.listen({
+      port: 0,
+      host: "127.0.0.1",
+      tls: { cert: await fs.readFile(certFile), key: await fs.readFile(keyFile) },
+    });
+    const previous = process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+    process.env.NODE_TLS_REJECT_UNAUTHORIZED = "0"; // the self-signed test cert
+    const clients: WebSocket[] = [];
+    try {
+      expect(url.startsWith("wss://")).toBe(true);
+      const daemon = await connectDaemon(url, { origin });
+      clients.push(daemon.ws);
+      const sessions = (relay as unknown as { sessions: Set<{ kind: string; ws: WebSocket; outboxBytes?: number }> })
+        .sessions;
+      const relaySide = () => [...sessions].find((x) => x.kind === "daemon");
+      const pending = () => {
+        const side = relaySide();
+        return side ? (side.outboxBytes ?? 0) + side.ws.bufferedAmount : 0;
+      };
+      const viewers = [];
+      for (let i = 0; i < 12; i++) {
+        const v = await connectViewer(url, daemon.hub);
+        clients.push(v.ws);
+        await v.online();
+        viewers.push({ v, conn: (await daemon.nextOpen()).conn, sent: 0 });
+      }
+      let daemonClosed = false;
+      void daemon.closed.then(() => {
+        daemonClosed = true;
+      });
+      const s = socket(daemon.ws);
+      const resume = s.resume.bind(s);
+      s.resume = () => s; // ws resumes on its own; only the throttled reads below take data
+      s.pause();
+      // Fill the kernel buffers until the relay itself holds well over the budget, steadily.
+      let steadySince = 0;
+      const fillDeadline = Date.now() + 30_000;
+      while (Date.now() < fillDeadline) {
+        for (const x of viewers) {
+          if (x.v.ws.bufferedAmount > 256 * 1024) continue;
+          const msg = Buffer.alloc(8 * 1024, 6);
+          msg.writeUInt32BE(x.sent++, 0);
+          x.v.send(msg);
+        }
+        if (pending() > 1.5 * budget) {
+          steadySince ||= Date.now();
+          if (Date.now() - steadySince >= 300) break;
+        } else steadySince = 0;
+        await sleep(2);
+      }
+      expect(pending()).toBeGreaterThan(1.5 * budget);
+      const stopAt = Date.now() + 8_000;
+      while (Date.now() < stopAt && relaySide()) {
+        s.read(Math.min(16 * 1024, s.readableLength) || 0);
+        await sleep(50);
+      }
+      expect(relaySide()).toBeDefined(); // not shed
+      expect(daemonClosed).toBe(false);
+      s.resume = resume;
+      s.resume();
+      // Every viewer's frames arrive in order, up to a shed cut (4013) if the viewer was cut.
+      const seen = new Map<number, number>(viewers.map(({ conn }) => [conn, 0]));
+      const cut = new Set<number>();
+      const sent = new Map<number, number>(viewers.map(({ conn, sent }) => [conn, sent]));
+      const done = () => [...seen].every(([conn, n]) => cut.has(conn) || n === sent.get(conn));
+      while (!done()) {
+        const frame = await daemon.nextFrame(20_000);
+        if (frame.op === OP.close) {
+          expect(decodeCloseBody(frame.body)?.code).toBe(CLOSE.slowConsumer);
+          cut.add(frame.conn);
+          continue;
+        }
+        expect(frame.op).toBe(OP.data);
+        expect(frame.body.readUInt32BE(0)).toBe(seen.get(frame.conn));
+        seen.set(frame.conn, seen.get(frame.conn)! + 1);
+      }
+      // (Viewers here push about 5 MB at a daemon taking 320 KB/s: the shed may cut the heaviest of them, by design.
+      // What this test holds is the daemon: never shed while it drains.)
+      expect(relay.stats().daemons).toBe(1);
+      expect(daemonClosed).toBe(false);
+    } finally {
+      if (previous === undefined) delete process.env.NODE_TLS_REJECT_UNAUTHORIZED;
+      else process.env.NODE_TLS_REJECT_UNAUTHORIZED = previous;
+      for (const ws of clients) ws.terminate();
+      await relay.close();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  }, 90_000);
+
+  // Round 4 re-review (b) LOW: a ping sent just before the gate is answered only after it (the pong waits behind the
+  // pause or the backlog). When the gate lifts, the heartbeat must not count that against the daemon or the viewers.
+  test("when the gate lifts, the daemon and its viewers count as alive for the next heartbeat", async () => {
+    r = await testRelay({
+      limits: { maxBufferedBytes: 64 * 1024, pingIntervalMs: 300 },
+      adminToken: ADMIN_TOKEN,
+      slowDaemonMs: 30_000,
+    });
+    const daemon = await r.daemon();
+    const viewers = [];
+    for (let i = 0; i < 2; i++) {
+      const v = await r.viewer(daemon.hub);
+      await v.online();
+      await daemon.nextOpen();
+      viewers.push(v);
+    }
+    const closed: string[] = [];
+    void daemon.closed.then(() => closed.push("daemon"));
+    for (const v of viewers) void v.closed.then(() => closed.push("viewer"));
+    const sessions = (r.relay as unknown as { sessions: Set<{ alive: boolean; kind: string; gatedSince?: number }> })
+      .sessions;
+    const gated = () => [...sessions].some((x) => x.kind === "daemon" && x.gatedSince !== undefined);
+    socket(daemon.ws).pause();
+    const deadline = Date.now() + 10_000;
+    while (!gated() && Date.now() < deadline) {
+      for (const v of viewers) v.send(Buffer.alloc(16 * 1024, 1));
+      await sleep(2);
+    }
+    expect(gated()).toBe(true);
+    // As if a heartbeat had pinged everyone just before the gate: no pong can arrive while it holds.
+    for (const x of sessions) x.alive = false;
+    socket(daemon.ws).resume();
+    await until(() => !gated(), 10_000);
+    await sleep(700); // two heartbeats after the gate lifted
+    expect(closed).toEqual([]);
+    expect(r.relay.stats()).toMatchObject({ daemons: 1, viewers: 2 });
+  }, 30_000);
 
   // L2: viewers paused by the gate still notice their peer is gone, so dead sockets do not hold the hub's slots.
   test("dead viewers paused by the gate are noticed and free their hub slots", async () => {

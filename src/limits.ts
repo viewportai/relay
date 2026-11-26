@@ -132,6 +132,10 @@ interface Offense {
  * Recent offenders (sockets cut for flooding or not reading), keyed by (IP, hub) in the relay. Each cut doubles the time
  * the key's next upgrades are refused. Bounded: least recently cut keys are evicted past `maxEntries`, and a key
  * expires `ttlMs` after its block ends, so a clean reconnect after that starts from zero.
+ *
+ * Accepted trade-off (round 4 review): someone able to get cut from more than `maxEntries` distinct (IP, hub) keys
+ * can evict an older offender early, which then reattaches without waiting. Memory stays bounded, and the daemon
+ * socket's hard cap, not this table, is what bounds the relay's buffers; backoff only slows the cycle.
  */
 export class OffenderTable {
   private readonly entries = new Map<string, Offense>();

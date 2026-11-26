@@ -139,6 +139,12 @@ interface DaemonSession extends Session {
   drainedAt: number;
   /** While gated: when the paused viewers were last probed with a ping. */
   probedAt: number;
+  /**
+   * Frames waiting to be written, in order. At most `SEND_WINDOW` bytes sit in the socket at once, so each write
+   * request stays small and its completion (drain progress) is visible at any rate, on TCP and TLS alike.
+   */
+  outbox: { frame: Buffer; done: (() => void) | undefined }[];
+  outboxBytes: number;
 }
 
 interface Hub {
@@ -155,6 +161,8 @@ const DEFAULT_SLOW_DAEMON_MS = 10_000;
  * peer that is gone fails, so a dead socket is noticed and frees its slot even though its EOF sits unread.
  */
 const PROBE_MS = 1_000;
+/** Bytes handed to a daemon socket at once; the rest waits in the relay's own queue (bounded by the hard cap). */
+const SEND_WINDOW = 64 * 1024;
 
 const silent: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const status = (code: string) => JSON.stringify({ type: "status", code });
@@ -444,6 +452,8 @@ class RelayServer implements Relay {
       drainMark: 0,
       drainedAt: 0,
       probedAt: 0,
+      outbox: [],
+      outboxBytes: 0,
     };
     this.track(session);
     session.timer = setTimeout(() => this.failRegister(session, "timeout"), this.limits.registerTimeoutMs);
@@ -518,6 +528,7 @@ class RelayServer implements Relay {
       // Same key proved again (a daemon restart): the old socket goes, its viewers' channels are dead.
       this.count("relay_registrations_total", { result: "replaced" });
       this.ungate(previous, false);
+      this.discardOutbox(previous);
       previous.hub = undefined;
       previous.conns.clear();
       this.release(previous);
@@ -541,6 +552,7 @@ class RelayServer implements Relay {
   private dropDaemon(session: DaemonSession, code?: number): void {
     const hub = session.hub;
     this.ungate(session, false);
+    this.discardOutbox(session);
     session.hub = undefined;
     session.conns.clear();
     this.release(session);
@@ -565,9 +577,7 @@ class RelayServer implements Relay {
     const conn = daemon.nextConn++;
     daemon.conns.set(conn, viewer);
     viewer.conn = conn;
-    daemon.ws.send(encodeFrame(OP.open, conn, Buffer.from(JSON.stringify({ ip_hash: viewer.ipHash }))), {
-      binary: true,
-    });
+    this.sendToDaemon(daemon, encodeFrame(OP.open, conn, Buffer.from(JSON.stringify({ ip_hash: viewer.ipHash }))));
     viewer.ws.send(status("relay.hub_online"));
     if (daemon.gatedSince !== undefined) viewer.ws.pause();
     this.shed(daemon);
@@ -621,7 +631,7 @@ class RelayServer implements Relay {
     if (this.shed(daemon) === session) return;
     const frame = encodeFrame(OP.data, session.conn, data);
     session.queued += frame.byteLength;
-    daemon.ws.send(frame, { binary: true }, () => {
+    this.sendToDaemon(daemon, frame, () => {
       session.queued -= frame.byteLength;
       if (session.retiredOn) session.retiredOn.retired -= frame.byteLength;
       if (daemon.gatedSince !== undefined) this.checkPressure(daemon);
@@ -655,10 +665,10 @@ class RelayServer implements Relay {
   private checkPressure(daemon: DaemonSession): void {
     if (daemon.done || !daemon.hub) return;
     const budget = this.limits.maxBufferedBytes;
-    const total = daemon.ws.bufferedAmount;
+    const total = pending(daemon);
     const now = this.clock.now();
     if (daemon.gatedSince !== undefined) {
-      const level = unwritten(daemon.ws);
+      const level = total;
       if (daemon.drainMark - level >= Math.min(64 * 1024, budget / 4)) {
         daemon.drainMark = level;
         daemon.drainedAt = now;
@@ -673,7 +683,7 @@ class RelayServer implements Relay {
     if (daemon.gatedSince === undefined) {
       if (total <= 2 * budget && daemon.retired <= budget) return;
       daemon.gatedSince = now;
-      daemon.drainMark = unwritten(daemon.ws);
+      daemon.drainMark = total;
       daemon.drainedAt = now;
       daemon.probedAt = now;
       this.count("relay_gated_total");
@@ -705,8 +715,12 @@ class RelayServer implements Relay {
     daemon.gatedSince = undefined;
     clearInterval(daemon.gateTimer);
     daemon.gateTimer = undefined;
+    // A ping sent before or during the gate is answered only now (behind the pause or the backlog): start the
+    // heartbeat count afresh rather than kill what the gate itself kept from answering.
+    daemon.alive = true;
     const hub = daemon.hub;
     if (!hub) return;
+    for (const viewer of hub.viewers) viewer.alive = true;
     if (!flush) {
       for (const viewer of hub.viewers) {
         viewer.held = [];
@@ -741,7 +755,7 @@ class RelayServer implements Relay {
    * stays within the budget plus one floor per viewer.
    */
   private shed(daemon: DaemonSession): ViewerSession | undefined {
-    const owned = daemon.ws.bufferedAmount - Math.max(0, daemon.retired);
+    const owned = pending(daemon) - Math.max(0, daemon.retired);
     if (owned <= this.limits.maxBufferedBytes || daemon.conns.size === 0) return undefined;
     let heaviest: ViewerSession | undefined;
     for (const viewer of daemon.conns.values()) if (!heaviest || viewer.queued > heaviest.queued) heaviest = viewer;
@@ -750,6 +764,36 @@ class RelayServer implements Relay {
     if (!heaviest || heaviest.queued <= fair) return undefined;
     this.dropViewer(heaviest, CLOSE.slowConsumer, true);
     return heaviest;
+  }
+
+  /** Queue a frame for the daemon socket (in order) and write what fits in the send window. */
+  private sendToDaemon(daemon: DaemonSession, frame: Buffer, done?: () => void): void {
+    if (daemon.done) {
+      done?.();
+      return;
+    }
+    daemon.outbox.push({ frame, done });
+    daemon.outboxBytes += frame.byteLength;
+    this.pump(daemon);
+  }
+
+  private pump(daemon: DaemonSession): void {
+    while (daemon.outbox.length > 0 && !daemon.done && daemon.ws.bufferedAmount < SEND_WINDOW) {
+      const { frame, done } = daemon.outbox.shift()!;
+      daemon.outboxBytes -= frame.byteLength;
+      daemon.ws.send(frame, { binary: true }, () => {
+        done?.();
+        this.pump(daemon);
+      });
+    }
+  }
+
+  /** The socket is gone: queued frames will never be written, but their accounting is settled. */
+  private discardOutbox(daemon: DaemonSession): void {
+    const queued = daemon.outbox;
+    daemon.outbox = [];
+    daemon.outboxBytes = 0;
+    for (const { done } of queued) done?.();
   }
 
   private detachViewer(viewer: ViewerSession): void {
@@ -775,7 +819,7 @@ class RelayServer implements Relay {
       // Its frames still in the daemon socket's buffer are retired: they drain, but count against nobody.
       daemon.retired += viewer.queued;
       viewer.retiredOn = daemon;
-      daemon.ws.send(encodeFrame(OP.close, viewer.conn, encodeCloseBody(closeCodeForDaemon(code))), { binary: true });
+      this.sendToDaemon(daemon, encodeFrame(OP.close, viewer.conn, encodeCloseBody(closeCodeForDaemon(code))));
     }
     viewer.conn = undefined;
     if (closeSocket) this.closeSocket(viewer, code);
@@ -799,7 +843,7 @@ class RelayServer implements Relay {
   /** Bytes buffered on every daemon socket together. */
   private daemonBufferedBytes(): number {
     let total = 0;
-    for (const s of this.sessions) if (s.kind === "daemon") total += s.ws.bufferedAmount;
+    for (const s of this.sessions) if (s.kind === "daemon") total += pending(s);
     return total;
   }
 
@@ -834,27 +878,8 @@ class RelayServer implements Relay {
 
 const offenderKey = (ip: string, hub: string): string => `${ip} ${hub}`;
 
-/**
- * Bytes not yet handed to the kernel, for measuring drain progress. `bufferedAmount` only drops when a whole write
- * request completes, and Node hands the backlog over as one request, so a slow peer would show no progress for its
- * whole backlog. libuv's write queue shrinks as bytes are actually written.
- */
-export function unwritten(ws: WebSocket): number {
-  const socket = (
-    ws as unknown as {
-      _socket?: {
-        writableLength: number;
-        _writableState?: { writelen?: unknown };
-        _handle?: { writeQueueSize?: unknown };
-      };
-    }
-  )._socket;
-  const queue = socket?._handle?.writeQueueSize;
-  const inFlight = socket?._writableState?.writelen;
-  if (!socket || typeof queue !== "number" || typeof inFlight !== "number") return ws.bufferedAmount;
-  // ws's own queue + what Node holds behind the request in flight + what of that request libuv has not written.
-  return Math.max(0, ws.bufferedAmount - socket.writableLength) + Math.max(0, socket.writableLength - inFlight) + queue;
-}
+/** Bytes waiting for a daemon socket: the relay's own queue plus what the socket holds. */
+const pending = (daemon: DaemonSession): number => daemon.outboxBytes + daemon.ws.bufferedAmount;
 
 /** A viewer close code the daemon can use: a sendable code, or 1001 for an abnormal end. */
 function closeCodeForDaemon(code: number): number {
