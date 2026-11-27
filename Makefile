@@ -31,10 +31,13 @@ contract:
 	  diff -q ../daemon/docs/reference/wire-protocol.mdx docs/reference/wire-protocol.mdx && echo "contract: in sync with ../daemon"; \
 	else echo "contract: ../daemon not present; skipped"; fi
 
+# Every examples/ts/<name>/main.ts, typechecked against src, then run end to end against dist (keyless).
 examples:
-	@echo "examples: none yet (docs phase); nothing to run"
+	$(PNPM) exec tsc -p examples
+	node scripts/run-examples.mjs
 
+# No em dashes, relative links resolve, README example fences match their example regions.
 docs:
-	@echo "docs: snippet extraction lands with the docs phase; nothing to run"
+	node scripts/check-docs.mjs
 
 check: lint types test build contract examples docs

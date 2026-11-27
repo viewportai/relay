@@ -1,0 +1,49 @@
+/**
+ * embed-server: mount the relay on an HTTP server you already run. `handleUpgrade` takes the WebSocket upgrades,
+ * `handleRequest` serves `/health` and `/metrics` (admin token), and your own routes stay yours. `publicUrl` is the
+ * URL daemons dial; its origin binds every registration proof, so set it to exactly what daemons will use.
+ */
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { createRelay, tokenAdmission } from "@viewportai/relay";
+import { connectDaemon } from "@viewportai/relay/testing";
+
+const token = "example-token-0123456789abcdef";
+const adminToken = "admin-token-0123456789abcdef";
+
+const server = createServer();
+await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+const port = (server.address() as AddressInfo).port;
+const base = `http://127.0.0.1:${port}`;
+
+// #region embed
+const relay = createRelay({
+  admission: tokenAdmission({ token }),
+  publicUrl: `ws://127.0.0.1:${port}`, // e.g. wss://relay.example behind your TLS terminator
+  adminToken,
+});
+server.on("upgrade", (req, socket, head) => relay.handleUpgrade(req, socket, head));
+server.on("request", (req, res) => {
+  if (req.url === "/app") return void res.end("your own route\n");
+  relay.handleRequest(req, res); // /health, /metrics, 404
+});
+// #endregion
+
+const daemon = await connectDaemon(`ws://127.0.0.1:${port}`, { origin: relay.origin!, token });
+
+// #region probe
+const get = (path: string, headers: Record<string, string> = {}) => fetch(`${base}${path}`, { headers });
+console.log(`GET /app      ${(await (await get("/app")).text()).trim()}`);
+console.log(`GET /health   ${await (await get("/health")).text()}`);
+console.log(`GET /metrics  ${(await get("/metrics")).status} without the admin token`);
+const metrics = await (await get("/metrics", { authorization: `Bearer ${adminToken}` })).text();
+for (const line of metrics.split("\n").filter((l) => /^relay_(hubs|connections|upgrades_total)/.test(l))) {
+  console.log(`  ${line}`);
+}
+// #endregion
+
+assert.match(metrics, /^relay_hubs 1$/m);
+daemon.close();
+await relay.close();
+await new Promise<void>((resolve) => server.close(() => resolve()));
