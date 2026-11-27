@@ -1,0 +1,49 @@
+# Contributing to Viewport Relay
+
+Thanks for helping. This repo is one TypeScript package, `@viewportai/relay`: the relay library, the
+`viewport-relay` CLI and the test helpers in `@viewportai/relay/testing`. It implements section 6 of the Viewport
+wire contract, so behavior on the wire is deliberate and pinned by tests.
+
+## Setup
+
+Requirements: Node 22 or newer. pnpm runs through corepack, which ships with Node.
+
+```sh
+make setup     # corepack pnpm install
+make check     # lint, types, tests with coverage, build + publint + attw, contract diff, examples, docs
+```
+
+Single steps: `make lint`, `make types`, `make test`, `make build`, `make examples`, `make docs`, and `make fix`
+to apply biome's formatting.
+
+## Examples
+
+Every `examples/ts/<name>/main.ts` runs with no keys or network beyond loopback. `make examples` typechecks them
+against `src/` and runs each one against the built `dist/` (run `make build` first when running it alone). To run
+one by hand:
+
+```sh
+node --experimental-strip-types examples/ts/route-bytes/main.ts
+```
+
+A README fenced block whose info string is `ts example=<name>#<region>` must equal that `// #region` of the
+example; `make docs` checks it, so the README never shows code that does not run.
+
+## The wire contract
+
+`docs/reference/wire-protocol.mdx` is a copy of the daemon's, which is the source. Change it in the daemon repo
+first, then copy it here byte for byte. With both repos side by side (`../daemon`), `make contract` diffs them.
+
+## Rules
+
+- Conventional commits (`feat:`, `fix:`, `docs:`, `test:`, `refactor:`, `chore:`), scoped where it helps
+  (`fix(relay): ...`).
+- Every behavior change has a test. Anything touching registration, admission, routing or limits gets a refusal
+  or over-limit test too.
+- Strict TypeScript, biome clean, coverage thresholds in `vitest.config.ts` hold.
+- The relay never parses channel bodies and never logs tokens. Keep it that way.
+- Writing style: direct, specific, no em dashes.
+
+## Security
+
+Do not open public issues for vulnerabilities. See [SECURITY.md](SECURITY.md).

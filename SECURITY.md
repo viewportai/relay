@@ -16,8 +16,8 @@ reporters in the release notes unless you prefer otherwise.
 
 ## Supported versions
 
-Security fixes land on the latest minor release.
-Versions before wire v1 (the 0.1 relay protocol) are not supported.
+Security fixes land on the latest minor release; until the first release, on `main`.
+The hosted-era relay protocol that predates wire v1 (earlier history in this repo) is not supported.
 
 ## Scope
 

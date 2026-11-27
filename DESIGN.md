@@ -1,6 +1,6 @@
 # Viewport Relay: design
 
-Status: In development. Target `0.2.0`. Wire contract: `docs/reference/wire-protocol.mdx` (copy of the daemon's,
+Status: v0.1.0, unreleased. Wire contract: `docs/reference/wire-protocol.mdx` (copy of the daemon's,
 which is the source; `make check` diffs them when both repos sit side by side).
 
 ## 0. What it is
@@ -11,9 +11,11 @@ service, no database. It routes ciphertext: authorization to watch or control a 
 ## 1. Quickstart
 
 ```bash
-npx @viewportai/relay --token "$(openssl rand -hex 32)"     # listens on 127.0.0.1:7072; the token admits daemons and viewers
-docker run -p 7072:7072 -e VIEWPORT_RELAY_TOKEN=... ghcr.io/viewportai/relay
+node dist/bin.js --token "$(openssl rand -hex 32)"     # from source; listens on 127.0.0.1:7072; the token admits both roles
 ```
+
+After the first release the same CLI ships as `npx @viewportai/relay` and as a container image built from the
+`Dockerfile` (not built or verified yet).
 
 ```ts
 import { createRelay, tokenAdmission } from "@viewportai/relay";
@@ -84,7 +86,8 @@ src/register.ts      challenge, X25519 proof check (node:crypto)
 src/admission.ts     tokenAdmission (constant-time compare over SHA-256 digests), openAdmission
 src/http.ts          /health, /metrics (admin token), 404 (ported split from owner-wip/2026 fc572ee)
 src/upgrade.ts       upgrade pipeline: rate limit, caps, path, auth, admit (same commit)
-src/limits.ts        RelayLimits defaults (wire 6.3), fixed window limiter (kept from 0.1; token bucket dropped, unused)
+src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter (kept from the hosted relay),
+                     OffenderTable: backoff per (IP, hub) for cut viewers
 src/security.ts      trusted proxy IP resolution (now walked from the right), constant-time compare (kept)
 src/frames.ts        daemon socket binary framing
 src/errors.ts        close codes, RelayError
@@ -92,7 +95,7 @@ src/cli.ts, bin.ts   viewport-relay
 src/testing/         testRelay() (exported as @viewportai/relay/testing), fake daemon and viewer sockets
 ```
 
-## 5. Removed from 0.1.0, and why
+## 5. Removed from the hosted-era relay, and why
 
 | Removed | Why |
 |---|---|
@@ -117,9 +120,22 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - A daemon `close` reaches the viewer as 4100 with the daemon's reason (clipped to 123 bytes), whatever code the
     daemon put in the frame. A viewer text frame is closed with 1003.
   - `ip_hash` = HMAC-SHA256(per-process salt, hub || 0 || ip), hex: stable per hub, not linkable across hubs.
-  - Buffer limit applies to each socket. A slow viewer socket is closed with 4013. The daemon socket is shared by
-    every viewer of its hub, so it is never closed for a viewer's traffic: the viewer whose message finds or leaves
-    it over budget is closed with 4013 instead (final review M2). A dead daemon is still found by ping.
+  - Buffer limit applies to each socket. A slow viewer socket is closed with 4013.
+  - The daemon socket is shared by every viewer of its hub, so its buffer is accounted per viewer. Over budget, the
+    viewer whose unflushed frames hold the largest share is cut with 4013, but only past its fair share (the budget
+    split across the hub's viewers, never under two maximum frames). Bytes of cut viewers are retired: they drain
+    but count against nobody.
+  - Hard cap on the daemon socket, retired bytes included: past twice the budget (or retired bytes alone over it)
+    viewer traffic is held back and viewer sockets stop being read; under the budget, forwarding resumes. Past four
+    times the budget, or held back without draining `min(64 KiB, budget / 4)` within `slowDaemonMs` (10 s), the
+    daemon is closed with 4013. Frames go through a relay queue with a 64 KiB write window, so drain progress shows
+    on TLS as well as TCP. A daemon that keeps draining, however slowly, is never shed. A dead daemon is found by
+    ping.
+  - A viewer cut for flooding or not reading backs off per (IP, hub), never per token (one token may serve every
+    viewer) or per IP alone (offices, CGNAT): the first cut is forgiven, then 2 s doubling to 5 min, forgotten
+    10 min after the block ends. The table holds 10,000 keys, least recently cut evicted first; an attacker cut
+    from more keys than that can evict an older offender early. Accepted: the hard cap, not this table, bounds
+    memory.
   - `maxMessageBytes` defaults to 65,600: one channel message (a frame tag plus one Noise message) with a little room.
   - On hub replacement viewers hear `hub_offline` then `hub_online` and get a new `conn` on the new socket.
 - The relay never parses `data` bodies. Hub ownership is proven, so a token holder cannot hijack another daemon's
@@ -145,13 +161,17 @@ Bob = relay ephemeral). All hex.
 
 ## Build status
 
-- [x] image.yml neutralized (manual trigger, push input defaults to false)
-- [x] DESIGN.md, wire contract copy
-- [x] Rewrite to wire v1 (register, multiplex, admission), port HTTP/upgrade split (branch `m5/wire-v1`)
-- [x] testRelay() and fake daemon/viewer in `@viewportai/relay/testing`; `viewport-relay` CLI
-- [x] Tests: 103 (registration incl. a fixed proof vector cross-checked against the daemon's algorithm, hub
-      replacement, multiplexing, offline/online, limits and slow consumer, auth forms, HTTP, CLI); coverage 97% stmts
-- [x] Tooling: pnpm, biome, tsup, Makefile (`make check` green), CI on Node 22/24 (actions not yet pinned by SHA)
-- [ ] Dockerfile moved to pnpm but not built locally
-- [ ] Docs, examples, hygiene, CHANGELOG
-- [ ] Adversarial review clean
+- [x] Wire v1 relay side: registration proof, viewer attach, multiplexing, hub replacement (branch `m5/wire-v1`)
+- [x] Admission (token, open, custom), HTTP split, `viewport-relay` CLI with TLS and limit overrides
+- [x] Limits and backpressure: caps, upgrade rate, per-viewer accounting, daemon socket hard cap, drain-rate
+      shedding on TCP and TLS, backoff per (IP, hub)
+- [x] `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer
+- [x] Tests: 119 in 9 files; coverage 96.7% statements, 93.8% branches. The daemon's `connectRelay` and viewer
+      client pass against this build (`test/relay/real-relay.test.ts` in the daemon repo, side by side, not in CI)
+- [x] Examples: 4, keyless, run by `make examples`; `make docs` keeps README fences equal to example regions
+- [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22 and 24 (actions not yet pinned
+      by SHA); `image.yml` manual only, push off by default
+- [x] Repo hygiene: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, CHANGELOG, issue and PR templates
+- [ ] Dockerfile builds and runs (moved to pnpm, never built)
+- [ ] Adversarial review signed off as clean (round 4 findings are fixed)
+- [ ] docs.getviewport.com/relay pages checked against this build (some still describe the hosted-era Redis backplane)

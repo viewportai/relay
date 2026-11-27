@@ -1,0 +1,14 @@
+name: Feature request
+description: Propose an addition or change
+labels: [enhancement]
+body:
+  - type: textarea
+    id: problem
+    attributes: { label: Problem, description: "What you are trying to do and why it is hard today" }
+    validations: { required: true }
+  - type: textarea
+    id: proposal
+    attributes: { label: Proposal, description: "API or CLI sketch, if you have one. Note any change to the wire contract (section 6)." }
+  - type: textarea
+    id: alternatives
+    attributes: { label: Alternatives considered }

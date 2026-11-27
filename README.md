@@ -1,58 +1,184 @@
 # Viewport Relay
 
-Status: **In development** (not published). Connects Viewport daemons on many machines to viewers anywhere.
-A small WebSocket router with token auth that routes end-to-end encrypted channels it cannot read.
-Contract: [wire protocol section 6](docs/reference/wire-protocol.mdx).
+A self-hosted WebSocket relay that lets viewers reach Viewport daemons on other machines, routing end-to-end
+encrypted traffic it cannot read. For anyone running agents on machines they want to watch and drive from elsewhere.
 
-## Run it
+## What it does
 
-```bash
-viewport-relay --token "$(openssl rand -hex 32)"           # 127.0.0.1:7072; the token admits daemons and viewers
-viewport-relay --host 0.0.0.0 --public-url wss://relay.example \
-  --daemon-token "$DAEMON_TOKEN" --viewer-token "$VIEWER_TOKEN" --admin-token "$ADMIN_TOKEN"
-viewport-relay --open                                       # no tokens, loopback only (development)
-```
+Daemons dial out and register a hub with a key proof; viewers attach by hub id; the relay forwards opaque bytes
+between them. From [`examples/ts/route-bytes`](examples/ts/route-bytes/main.ts) (the daemon and viewer are the
+test fakes from `@viewportai/relay/testing`):
 
-Every flag has a `VIEWPORT_RELAY_*` env twin (`viewport-relay --help`). `--public-url` is the URL daemons dial: its
-origin binds every registration proof, so it must match exactly (`wss://relay.example`, no path).
+```ts example=route-bytes#readme
+const relay = createRelay({ admission: tokenAdmission({ token }) });
+const { url, origin } = await relay.listen({ port: 0 }); // 127.0.0.1, ephemeral port
 
-## Use it as a library
-
-```ts
-import { createRelay, tokenAdmission } from "@viewportai/relay";
-
-const relay = createRelay({
-  admission: tokenAdmission({ daemons: [daemonToken], viewers: [viewerToken] }),
-  publicUrl: "wss://relay.example",
-});
-await relay.listen({ host: "0.0.0.0", port: 7072 });
-```
-
-## Test with it
-
-```ts
-import { testRelay } from "@viewportai/relay/testing";
-
-const relay = await testRelay();                // loopback, ephemeral port, openAdmission()
-const daemon = await relay.daemon();            // registers with a real X25519 proof
-const viewer = await relay.viewer(daemon.hub);
+const daemon = await connectDaemon(url, { origin, token }); // proves its X25519 key, owns its hub
+const viewer = await connectViewer(url, daemon.hub, { token });
 await viewer.online();
-const { conn } = await daemon.nextOpen();
-viewer.send(new Uint8Array([1, 2, 3]));         // arrives as daemon.nextFrame(): { op: 0x11, conn, body }
-await relay.close();
+
+viewer.send(new TextEncoder().encode("ciphertext from the viewer"));
+const { conn, ipHash } = await daemon.nextOpen();
+const frame = await daemon.nextFrame();
+daemon.send(conn, new TextEncoder().encode("ciphertext from the daemon"));
+const reply = await viewer.next();
+
+console.log(`hub      ${daemon.hub}`);
+console.log(`daemon   conn ${conn} opened (ip_hash ${ipHash.slice(0, 12)}...), got "${frame.body}"`);
+console.log(`viewer   got "${reply.toString()}"`);
+console.log(`stats    ${JSON.stringify(relay.stats())}`);
 ```
 
-## What it guarantees
+Output (the hub id and `ip_hash` differ on every run):
 
-- A daemon owns its hub by proving its X25519 key on every registration, bound to this relay's origin. A token
-  holder cannot take another daemon's hub, and a relay cannot replay a daemon's answer elsewhere.
-- Relay tokens decide who may use the relay. They never grant access to a daemon; the daemon decides that.
-- The relay never parses channel bodies. It sees hub ids, connection counts, sizes and timing.
+```text
+hub      vpd_3l7qhqnnqveqeq4fovnaws2mtd
+daemon   conn 1 opened (ip_hash 4fd4f5f58720...), got "ciphertext from the viewer"
+viewer   got "ciphertext from the daemon"
+stats    {"hubs":1,"daemons":1,"pendingDaemons":0,"viewers":1,"connections":2}
+```
 
-## Develop
+## Install
+
+Not yet on npm or as a container image; the first release lands December 11, 2026. Until then,
+install from source (Node 22 or newer; the Makefile runs pnpm through corepack, which ships with Node):
 
 ```bash
-make setup && make check    # lint, types, tests with coverage, build + publint + attw, contract diff
+git clone https://github.com/viewportai/relay.git && cd relay
+make setup                        # corepack pnpm install
+corepack pnpm exec tsup           # builds dist/, including the viewport-relay CLI at dist/bin.js
 ```
 
-Apache-2.0. Security reports: see [SECURITY.md](SECURITY.md).
+A [`Dockerfile`](Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`), but
+it has not been built and verified yet.
+
+## Getting started in 5 minutes
+
+1. Start a relay on loopback. The token admits daemons and viewers; it must be at least 16 RFC 7230 token characters.
+
+   ```bash
+   node dist/bin.js --token "$(openssl rand -hex 32)"
+   ```
+
+   ```text
+   {"time":"2026-11-27T19:19:27.555Z","level":"info","message":"listening","url":"ws://127.0.0.1:7072","origin":"ws://127.0.0.1:7072"}
+   viewport-relay 0.1.0 listening on ws://127.0.0.1:7072 (origin ws://127.0.0.1:7072)
+   ```
+
+2. Check it from another terminal:
+
+   ```bash
+   curl -s localhost:7072/health     # {"ok":true}
+   ```
+
+3. Run the examples. Each starts its own relay in process, so none needs the one above or any key:
+
+   ```bash
+   make examples
+   ```
+
+4. Connect a real daemon. In [Viewport Daemon](https://github.com/viewportai/daemon), `connectRelay` registers a
+   daemon's hub on a relay. Its `examples/ts/pair-relay` example pairs a viewer and streams a session through an
+   in-process relay stand-in; to use the relay from step 1, pass its URL and token instead:
+
+   ```ts
+   const link = await connectRelay(server, { url: "ws://127.0.0.1:7072", token, sharedToken: true });
+   ```
+
+   `sharedToken: true` says one token admits both roles, so it may go in pair links. With separate tokens, start
+   the relay with `--daemon-token` and `--viewer-token` and pass `viewerToken` to `connectRelay` instead.
+
+To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://relay.example`, no path): its origin
+binds every registration proof. Every flag has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
+
+## Use cases
+
+- **Reach daemons behind NAT.** Daemons only dial out, so a machine with no open port is reachable through one
+  relay you run. [`route-bytes`](examples/ts/route-bytes/main.ts)
+- **Separate operator credentials.** Give daemons and viewers different token lists; a viewer token cannot
+  register a hub, and browsers pass the token as a WebSocket subprotocol.
+  [`separate-tokens`](examples/ts/separate-tokens/main.ts)
+- **Mount it on a server you already run.** `handleUpgrade` and `handleRequest` attach to any Node HTTP server
+  behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token.
+  [`embed-server`](examples/ts/embed-server/main.ts)
+- **Test your own daemon or viewer client.** `testRelay()` runs a real relay on loopback with fake daemons and
+  viewers that speak the wire contract, including hub replacement on reconnect.
+  [`test-helpers`](examples/ts/test-helpers/main.ts)
+
+## Security model
+
+- **The relay sees metadata, never plaintext.** It sees hub ids, client IPs, which hub each viewer attaches to,
+  connection counts, message sizes and timing. Channel bodies are Noise messages between the viewer's key and the
+  daemon's key; the relay never parses them. It passes daemons an `ip_hash` (HMAC with a per-process salt, per
+  hub) rather than the viewer's IP. Hiding metadata from the relay operator is out of scope for v1.
+- **A daemon owns its hub by proof.** Each registration proves the daemon's X25519 key through an HKDF-derived
+  proof bound to this relay's origin, so a token holder cannot take another daemon's hub and a relay cannot replay
+  a daemon's answer elsewhere. The proof vector is pinned in `test/register.test.ts` and in [DESIGN.md](DESIGN.md).
+- **Relay tokens are operator credentials, not daemon access.** They decide who may use the relay. Pairing and
+  every request go through the daemon's key, so a malicious relay or token holder can deny service but cannot read
+  a channel or pair with a daemon.
+- **Denial-of-service bounds (defaults, all overridable).** Upgrades are limited to 120 per minute per IP (plain
+  HTTP 429 past twice that); connections are capped at 2,000 in total, 50 per IP and 64 viewers per hub; messages
+  at 65,600 bytes; each socket's buffer at 4 MiB. The daemon socket is shared by every viewer of its hub, so its
+  buffer is accounted per viewer: the viewer holding the largest share over its fair share is cut (4013), never
+  the daemon for a viewer's traffic. Past twice the budget, viewer traffic is held back; past four times, or
+  without draining at least `min(64 KiB, budget / 4)` in 10 s, the daemon socket is closed. Drain progress is
+  measured through a 64 KiB write window, so it shows on TCP and TLS alike. A viewer cut for not reading backs off
+  per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
+- **Known limits.** State is in memory in one process: a restart drops every connection and clients reconnect.
+  The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
+  across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.
+  Per-IP limits do not stop a distributed flood from filling the global connection cap. `--open` admits anyone on
+  loopback and refuses proxied requests; never put it behind a reverse proxy.
+
+Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
+
+## How it fits with Viewport
+
+The relay is the only network service in the collection, and it is optional: a viewer can also reach a daemon
+directly. It implements section 6 of the wire contract
+([`docs/reference/wire-protocol.mdx`](docs/reference/wire-protocol.mdx)), kept byte-identical to the daemon's
+copy, which is the source; `make check` diffs them when both repos sit side by side.
+
+| Package | What it is | With the relay |
+|---|---|---|
+| core | Shared runtime: schemas, errors, events, tools | Not used |
+| evals | Declarative evals for agent trajectories | Not used |
+| hitl | Human approval gates before agent side effects | Not used |
+| context | Progressive skill and context loading | Not used |
+| daemon | Runs and supervises coding agents on your machines | `connectRelay` and the viewer client are tested against this relay's build (`test/relay/real-relay.test.ts` in the daemon repo, run when both checkouts sit side by side) |
+| relay | This repo | |
+| console | Local control plane and dashboard | Pairs daemons through a relay using the daemon's client; tested against the daemon's in-process relay, not this build |
+
+## Docs
+
+- [docs.getviewport.com/relay](https://docs.getviewport.com/relay) and [docs.getviewport.com](https://docs.getviewport.com)
+- [Wire contract, section 6](docs/reference/wire-protocol.mdx): registration, viewer side, auth and limits, close codes
+- [DESIGN.md](DESIGN.md): API, module map, decisions and the registration proof vector
+
+## Background
+
+Viewport started in early 2026. These packages are the v0.1 rebuild: a set of small, composable primitives for
+building agents that act, distilled from patterns the author built while leading an agent platform. They are
+designed to work alone or together.
+
+## Status
+
+v0.1, unreleased.
+
+| Area | Status |
+|---|---|
+| Wire v1 relay side: registration proof, viewer attach, multiplexing, hub replacement | Built |
+| Token admission, open admission for loopback development | Built |
+| Limits and backpressure: caps, upgrade rate, per-viewer accounting, daemon hard cap, backoff | Built |
+| `viewport-relay` CLI, TLS, `/health`, `/metrics` | Built |
+| `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer | Built |
+| Examples (4, run in `make check`) | Built |
+| Adversarial security review of the limits | In review |
+| Container image (Dockerfile present, unverified) | Planned |
+| Multi-instance relays behind a shared backplane | Planned |
+| npm release | Planned |
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).
