@@ -89,7 +89,8 @@ it has not been built and verified yet.
    the relay with `--daemon-token` and `--viewer-token` and pass `viewerToken` to `connectRelay` instead.
 
 To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://relay.example`, no path): its origin
-binds every registration proof. Every flag has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
+binds every registration proof ([`listen-modes`](examples/ts/listen-modes/main.ts) shows the same from the
+API). Every flag has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
 
 ## Use cases
 
@@ -174,7 +175,7 @@ v0.1, unreleased.
 | Limits and backpressure: caps, upgrade rate, per-viewer accounting, daemon hard cap, backoff | Built |
 | `viewport-relay` CLI, TLS, `/health`, `/metrics` | Built |
 | `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer | Built |
-| Examples (4, run in `make check`) | Built |
+| Examples (5, run in `make check`) | Built |
 | Adversarial security review of the limits | In review |
 | Container image (Dockerfile present, unverified) | Planned |
 | Multi-instance relays behind a shared backplane | Planned |

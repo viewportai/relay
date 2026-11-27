@@ -11,28 +11,36 @@ service, no database. It routes ciphertext: authorization to watch or control a 
 ## 1. Quickstart
 
 ```bash
-node dist/bin.js --token "$(openssl rand -hex 32)"     # from source; listens on 127.0.0.1:7072; the token admits both roles
+export TOKEN=$(openssl rand -hex 32)
+node dist/bin.js --token "$TOKEN"     # from source; listens on 127.0.0.1:7072; the token admits both roles
 ```
 
 After the first release the same CLI ships as `npx @viewportai/relay` and as a container image built from the
 `Dockerfile` (not built or verified yet).
 
-```ts
-import { createRelay, tokenAdmission } from "@viewportai/relay";
+The snippets below are regions of the examples that `make examples` runs; `make docs` keeps them identical.
+Off loopback, `publicUrl` is required ([`listen-modes`](examples/ts/listen-modes/main.ts)):
 
-const relay = createRelay();                                  // tokenAdmission() reading VIEWPORT_RELAY_TOKEN
-await relay.listen({ port: 7072, host: "0.0.0.0" });
-
-// separate token lists per role
-createRelay({ admission: tokenAdmission({ daemons: [daemonToken], viewers: [viewerToken] }) });
+```ts example=listen-modes#public
+const relay = createRelay({
+  admission: tokenAdmission({ token }), // the default, tokenAdmission(), reads VIEWPORT_RELAY_TOKEN
+  publicUrl: "wss://relay.example", // what daemons dial; required off loopback
+});
+const { port, origin } = await relay.listen({ port: 0, host: "0.0.0.0" }); // port 7072 in production
 ```
 
-Tests and examples run daemon, relay and viewer in one process:
+Separate token lists per role ([`separate-tokens`](examples/ts/separate-tokens/main.ts)):
 
-```ts
-import { createRelay, openAdmission } from "@viewportai/relay";
-const relay = createRelay({ admission: openAdmission() });   // only allowed on loopback
-const { url } = await relay.listen({ port: 0 });
+```ts example=separate-tokens#tokens
+const relay = createRelay({ admission: tokenAdmission({ daemons: [daemonToken], viewers: [viewerToken] }) });
+const { url, origin } = await relay.listen({ port: 0 });
+```
+
+Tests and examples run daemon, relay and viewer in one process on loopback:
+
+```ts example=listen-modes#open
+const dev = createRelay({ admission: openAdmission() }); // loopback only; refuses proxied requests
+const { url } = await dev.listen({ port: 0 });
 ```
 
 ## 2. Concepts
@@ -49,19 +57,35 @@ const { url } = await relay.listen({ port: 0 });
 ```ts
 createRelay(options: {
   admission?: Admission;                 // tokenAdmission(): VIEWPORT_RELAY_TOKEN admits both roles
-  limits?: Partial<RelayLimits>;          // wire 6.3 defaults
-  trustedProxies?: string[];              // X-Forwarded-For honoured only from these
+  limits?: Partial<RelayLimits>;          // wire 6.3 defaults (DEFAULT_LIMITS)
+  trustedProxies?: string[];              // X-Forwarded-For honoured only from these (IPs or CIDRs)
   adminToken?: string;                    // enables /metrics
-  publicUrl?: string;                     // the URL daemons dial; its origin binds registration (wire 6.1). Optional on loopback
+  publicUrl?: string;                     // the URL daemons dial; its origin binds registration (wire 6.1).
+                                          // Required off loopback; on loopback it defaults to the listen address
   name?: string;                          // reported in `registered`
   logger?: Logger; clock?: Clock;
+  backoff?: Partial<{                     // refusal (4008) for viewers cut with 4013, per (IP, hub)
+    baseMs: number;                       // 2 s, doubling per cut
+    maxMs: number;                        // 5 min
+    ttlMs: number;                        // forgotten 10 min after the block ends
+    maxEntries: number;                   // 10,000 keys, least recently cut evicted first
+    graceStrikes: number;                 // 1: the first cut is forgiven
+  }>;
+  slowDaemonMs?: number;                  // 10 s: a held-back daemon socket draining less than
+                                          // min(64 KiB, budget / 4) in this long is closed with 4013
 }): Relay
 interface Relay {
-  listen(opts?: { port?; host?; tls? }): Promise<{ url: string; port: number; origin: string }>;
+  listen(opts?: { port?; host?; tls?: { cert; key } }): Promise<{ url: string; port: number; origin: string }>;
   handleUpgrade(req, socket, head): void; handleRequest(req, res): void;   // bring your own server
   readonly origin: string | undefined; stats(): RelayStats; close(): Promise<void>;
 }
-type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; hub?: string; ip: string }) =>
+interface RelayStats { hubs; daemons; pendingDaemons; viewers; connections: number }
+interface RelayLimits {
+  maxMessageBytes; maxBufferedBytes; maxViewersPerHub; maxConnections; maxConnectionsPerIp;
+  upgradesPerMinutePerIp; pingIntervalMs; registerTimeoutMs: number;
+}
+type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; hub?: string; ip: string;
+  forwarded?: boolean }) =>                // forwarded: the upgrade carried X-Forwarded-For or Forwarded
   Promise<{ ok: true; principal?: string } | { ok: false; code: "relay.unauthorized" | "relay.forbidden" }>;
 ```
 
@@ -69,6 +93,10 @@ type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; h
 tokenAdmission(options?: { token?: string; daemons?: string[]; viewers?: string[] }): Admission  // token: both roles
 openAdmission(): Admission                                                                      // loopback only, never proxied
 ```
+
+Also exported: `CLOSE` (close codes), `RelayError`, `DEFAULT_LIMITS`, `hubIdOf(daemonKey)`, `relayOrigin(publicUrl)`,
+`RELAY_VERSION`. `@viewportai/relay/testing` exports `testRelay()`, `connectDaemon()`, `connectViewer()`,
+`daemonKey()` and the frame and proof helpers.
 
 CLI `viewport-relay` with flags or env `VIEWPORT_RELAY_*` (`TOKEN`, `DAEMON_TOKENS`, `VIEWER_TOKENS`, `HOST`,
 `PORT`, `PUBLIC_URL`, `ADMIN_TOKEN`, `TRUSTED_PROXIES`, `TLS_CERT`, `TLS_KEY`, limit overrides such as
@@ -169,7 +197,7 @@ Bob = relay ephemeral). All hex.
 - [x] `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer
 - [x] Tests: 119 in 9 files; coverage 96.7% statements, 93.8% branches. The daemon's `connectRelay` and viewer
       client pass against this build (`test/relay/real-relay.test.ts` in the daemon repo, side by side, not in CI)
-- [x] Examples: 4, keyless, run by `make examples`; `make docs` keeps README fences equal to example regions
+- [x] Examples: 5, keyless, run by `make examples`; `make docs` keeps README and DESIGN fences equal to example regions
 - [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22 and 24 (actions not yet pinned
       by SHA); `image.yml` manual only, push off by default
 - [x] Repo hygiene: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, CHANGELOG, issue and PR templates
