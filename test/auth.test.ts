@@ -162,9 +162,17 @@ describe("tokenAdmission and openAdmission", () => {
   });
 
   test("tokens must be RFC 7230 token characters and long enough", () => {
-    expect(() => tokenAdmission({ token: "has space in it 0123456789" })).toThrow(/token characters/);
-    expect(() => tokenAdmission({ daemons: ["short"] })).toThrow(/at least 16/);
+    expect(() => tokenAdmission({ token: "has space in it 0123456789" })).toThrow(/^token: .*token characters/);
+    expect(() => tokenAdmission({ daemons: ["short"] })).toThrow(/^daemon token: .*at least 16/);
     expect(() => tokenAdmission({ viewers: ["ok-token-0123456789", "é".repeat(20)] })).toThrow();
+    const saved = process.env.VIEWPORT_RELAY_TOKEN;
+    process.env.VIEWPORT_RELAY_TOKEN = "short";
+    try {
+      expect(() => tokenAdmission()).toThrow(/^VIEWPORT_RELAY_TOKEN: /);
+    } finally {
+      if (saved === undefined) delete process.env.VIEWPORT_RELAY_TOKEN;
+      else process.env.VIEWPORT_RELAY_TOKEN = saved;
+    }
   });
 
   test("openAdmission admits loopback only, and the relay refuses to expose it", async () => {

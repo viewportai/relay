@@ -32,7 +32,8 @@ export interface TokenAdmissionOptions {
   viewers?: readonly string[];
 }
 
-function checkToken(token: string, where: string): void {
+/** Throws unless `token` is RFC 7230 token characters and long enough. `where` names its source in the message. */
+export function checkToken(token: string, where: string): void {
   if (!isTokenChars(token)) {
     throw new RelayError("relay.invalid_config", `${where}: tokens must be RFC 7230 token characters.`);
   }
@@ -56,8 +57,9 @@ export function tokenAdmission(options: TokenAdmissionOptions = {}): Admission {
       "No relay token. Set VIEWPORT_RELAY_TOKEN, pass tokenAdmission({ token }), or use openAdmission() on loopback.",
     );
   }
-  for (const t of daemons) checkToken(t, "daemon token");
-  for (const t of viewers) checkToken(t, "viewer token");
+  if (both !== undefined) checkToken(both, noneGiven ? "VIEWPORT_RELAY_TOKEN" : "token");
+  for (const t of options.daemons ?? []) checkToken(t, "daemon token");
+  for (const t of options.viewers ?? []) checkToken(t, "viewer token");
   const digests = { daemon: daemons.map(sha256), viewer: viewers.map(sha256) };
   return async ({ role, token }) => {
     if (token === undefined || !isTokenChars(token)) return { ok: false, code: "relay.unauthorized" };

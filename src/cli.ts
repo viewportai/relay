@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { type Admission, openAdmission, tokenAdmission } from "./admission.js";
+import { type Admission, checkToken, openAdmission, tokenAdmission } from "./admission.js";
 import { RelayError } from "./errors.js";
 import { DEFAULT_LIMITS, type RelayLimits } from "./limits.js";
 import { createRelay, type ListenOptions, type Logger, type Relay, type RelayOptions } from "./relay.js";
@@ -88,6 +88,10 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): CliCo
         'No token. Pass --token "$(openssl rand -hex 32)" (or VIEWPORT_RELAY_TOKEN), or --open on loopback.',
       );
     }
+    // Name the flag or variable a bad token came from before the library checks it again.
+    if (token) checkToken(token, values.token ? "--token" : "VIEWPORT_RELAY_TOKEN");
+    for (const t of daemons) checkToken(t, values["daemon-token"] ? "--daemon-token" : "VIEWPORT_RELAY_DAEMON_TOKENS");
+    for (const t of viewers) checkToken(t, values["viewer-token"] ? "--viewer-token" : "VIEWPORT_RELAY_VIEWER_TOKENS");
     admission = tokenAdmission({ ...(token ? { token } : {}), daemons, viewers });
   }
 

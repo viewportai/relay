@@ -49,6 +49,13 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
     expect(() => parseCli(["--limit", "nope=1"], env)).toThrow(/Unknown limit/);
     expect(() => parseCli(["--tls-cert", "x.pem"], env)).toThrow(/go together/);
     expect(() => parseCli(["--wat"], env)).toThrow();
+    // A bad token names the flag or variable it came from.
+    expect(() => parseCli(["--token", "short"], {})).toThrow(/^--token: .*at least 16/);
+    expect(() => parseCli([], { VIEWPORT_RELAY_TOKEN: "short" })).toThrow(/^VIEWPORT_RELAY_TOKEN: /);
+    expect(() => parseCli(["--daemon-token", "short"], {})).toThrow(/^--daemon-token: /);
+    expect(() => parseCli([], { VIEWPORT_RELAY_DAEMON_TOKENS: "short" })).toThrow(/^VIEWPORT_RELAY_DAEMON_TOKENS: /);
+    expect(() => parseCli(["--viewer-token", "short"], {})).toThrow(/^--viewer-token: /);
+    expect(() => parseCli([], { VIEWPORT_RELAY_VIEWER_TOKENS: "short" })).toThrow(/^VIEWPORT_RELAY_VIEWER_TOKENS: /);
     expect(parseCli(["--help"], {})).toBe("help");
     expect(parseCli(["-v"], {})).toBe("version");
   });
