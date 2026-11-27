@@ -3,12 +3,12 @@
  * The relay reads `op` and `conn` and treats `body` as opaque bytes (wire 4.1, 6.3).
  */
 export const OP = { open: 0x10, data: 0x11, close: 0x12 } as const;
-export type Op = (typeof OP)[keyof typeof OP];
+type Op = (typeof OP)[keyof typeof OP];
 
 export const FRAME_HEADER_BYTES = 5;
 export const MAX_CONN = 0xffff_ffff;
 
-export interface Frame {
+interface Frame {
   op: number;
   conn: number;
   body: Buffer;

@@ -184,7 +184,7 @@ describe("tokenAdmission and openAdmission", () => {
     expect(() => createRelay({ admission: open, trustedProxies: ["10.0.0.1"] })).toThrow(/trustedProxies/);
   });
 
-  test("openAdmission refuses proxied requests: X-Forwarded-For or Forwarded (final review L5)", async () => {
+  test("openAdmission refuses proxied requests: X-Forwarded-For or Forwarded", async () => {
     const open = openAdmission();
     expect(await open({ role: "viewer", token: undefined, ip: "127.0.0.1", forwarded: true })).toEqual({
       ok: false,

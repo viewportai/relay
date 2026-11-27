@@ -88,7 +88,7 @@ describe("limits (wire 6.3)", () => {
   });
 
   // These budgets sit above the two-frame floor (131 KB), so the shed cuts the flooder before the 2x hard cap gates
-  // the hub; under the floor the gate holds the flood back instead (see the H-R1 tests).
+  // the hub; under the floor the gate holds the flood back instead (see the hard cap tests in backpressure.test.ts).
   test("a viewer that floods a slow daemon socket is cut off with 4013; the daemon and other viewers stay", async () => {
     r = await testRelay({ limits: { maxBufferedBytes: 512 * 1024 } });
     const daemon = await r.daemon();
@@ -118,7 +118,7 @@ describe("limits (wire 6.3)", () => {
     expect((await quiet.next()).toString()).toBe("still here");
   });
 
-  test("a flooder and an honest viewer share a slow daemon socket: only the flooder is cut (re-review M7)", async () => {
+  test("a flooder and an honest viewer share a slow daemon socket: only the flooder is cut", async () => {
     r = await testRelay({ limits: { maxBufferedBytes: 512 * 1024 } });
     const daemon = await r.daemon();
     const flooder = await r.viewer(daemon.hub);
@@ -158,7 +158,7 @@ describe("limits (wire 6.3)", () => {
     expect((await honest.next()).toString()).toBe("still here");
   });
 
-  // Round 3 M7: after the flooder is cut, its frames still sit in the daemon socket's buffer. They must not make an
+  // After the flooder is cut, its frames still sit in the daemon socket's buffer. They must not make an
   // honest viewer "heaviest", and no viewer's share may be smaller than two of the largest frames.
   for (const [label, limits, idle, honestBytes] of [
     [
@@ -174,7 +174,7 @@ describe("limits (wire 6.3)", () => {
       DEFAULT_LIMITS.maxMessageBytes,
     ],
   ] as const) {
-    test(`${label}: only the flooder is cut (round 3 M7)`, async () => {
+    test(`${label}: only the flooder is cut`, async () => {
       r = await testRelay({ limits });
       const daemon = await r.daemon();
       const flooder = await r.viewer(daemon.hub);

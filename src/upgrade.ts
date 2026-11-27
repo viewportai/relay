@@ -9,9 +9,9 @@ import { isTokenChars, resolveClientIp } from "./security.js";
 
 export const SUBPROTOCOL = "viewport.relay.v1";
 /** `retry_after_ms` sent when a connection cap (not the upgrade rate) refuses a socket. */
-export const CAP_RETRY_AFTER_MS = 5_000;
+const CAP_RETRY_AFTER_MS = 5_000;
 /** A rejected socket gets this long to read its close frame before it is destroyed. */
-export const REJECT_GRACE_MS = 2_000;
+const REJECT_GRACE_MS = 2_000;
 
 /**
  * The token from `Authorization: Bearer <token>` or `Sec-WebSocket-Protocol: viewport.relay.v1, auth.<token>`
@@ -46,7 +46,7 @@ export function parseUpgradeAuth(
   return { ok: true, token: fromHeader ?? fromProtocol };
 }
 
-export interface UpgradeHost {
+interface UpgradeHost {
   limits: RelayLimits;
   admission: Admission;
   isTrustedProxy: (ip: string) => boolean;

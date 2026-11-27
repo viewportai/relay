@@ -23,7 +23,7 @@ export type AdmissionResult =
 export type Admission = (request: AdmissionRequest) => Promise<AdmissionResult>;
 
 const OPEN = Symbol.for("viewport.relay.openAdmission");
-export const MIN_TOKEN_CHARS = 16;
+const MIN_TOKEN_CHARS = 16;
 
 export interface TokenAdmissionOptions {
   /** Admits both roles. Defaults to `VIEWPORT_RELAY_TOKEN` when no option is given. */

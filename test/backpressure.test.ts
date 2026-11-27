@@ -55,9 +55,9 @@ async function metrics(): Promise<Map<string, number>> {
   return out;
 }
 
-describe("daemon socket hard cap (round 4 H-R1)", () => {
-  // The reviewer's probe: the daemon stops reading; a viewer floods until cut (4013), reconnects and floods again.
-  // Before the cap, cut bytes went to `retired` and stopped counting, so every cycle added another full budget.
+describe("daemon socket hard cap", () => {
+  // The daemon stops reading; a viewer floods until cut (4013), reconnects and floods again. Cut bytes go to
+  // `retired` and count against no viewer, so without the cap every cycle would add another full budget.
   test("the flood, cut, reconnect cycle cannot grow the daemon socket's buffer; the honest viewer stays", async () => {
     const budget = 256 * 1024;
     r = await testRelay({
@@ -150,6 +150,39 @@ describe("daemon socket hard cap (round 4 H-R1)", () => {
     expect((await daemon.nextFrame()).body.toString()).toBe("after");
   }, 60_000);
 
+  // Viewer traffic is held back from twice the budget, so four times is reached in one step: one message larger than
+  // twice the budget (a budget under half of maxMessageBytes) landing while the daemon socket is backed up.
+  test("a daemon socket past four times the budget is closed with 4013 at once", async () => {
+    const budget = 16 * 1024;
+    r = await testRelay({ limits: { maxBufferedBytes: budget }, adminToken: ADMIN_TOKEN, slowDaemonMs: 120_000 });
+    const daemon = await r.daemon();
+    const viewer = await r.viewer(daemon.hub);
+    await viewer.online();
+    await daemon.nextOpen();
+    socket(daemon.ws).pause();
+    let daemonCode: number | undefined;
+    void daemon.closed.then((c) => {
+      daemonCode = c.code;
+    });
+    // Fill the paused daemon's kernel buffers with small frames until the relay itself holds a little.
+    const fill = Date.now() + 10_000;
+    while (daemonBuffered() === 0 && Date.now() < fill) {
+      viewer.send(Buffer.alloc(1024, 1));
+      await sleep(1);
+    }
+    expect(daemonBuffered()).toBeGreaterThan(0);
+    expect(daemonBuffered()).toBeLessThan(2 * budget);
+    viewer.send(Buffer.alloc(65_600, 2)); // one maximum message: over 4 * budget in one step
+    const deadline = Date.now() + 5_000;
+    while (((await metrics()).get("relay_slow_daemons_total") ?? 0) < 1 && Date.now() < deadline) await sleep(5);
+    expect((await metrics()).get("relay_slow_daemons_total")).toBe(1);
+    expect((await metrics()).get("relay_gated_total") ?? 0).toBe(0); // closed by the cap, not the slow-drain timer
+    socket(daemon.ws).resume();
+    await until(() => daemonCode !== undefined, 5_000);
+    expect(daemonCode).toBe(CLOSE.slowConsumer);
+    expect(r.relay.stats()).toMatchObject({ daemons: 0, viewers: 1 });
+  }, 30_000);
+
   test("a daemon that stays over the cap past slowDaemonMs is closed with 4013; viewers stay and hear hub_offline", async () => {
     r = await testRelay({ limits: { maxBufferedBytes: 64 * 1024 }, adminToken: ADMIN_TOKEN, slowDaemonMs: 300 });
     const daemon = await r.daemon();
@@ -188,7 +221,7 @@ describe("daemon socket hard cap (round 4 H-R1)", () => {
   }, 30_000);
 });
 
-describe("backoff after a cut (round 4 H-R1)", () => {
+describe("backoff after a cut", () => {
   test("a viewer cut for not reading waits after its forgiven first cut, doubling; honest reconnects are never delayed", async () => {
     let now = 1_000_000;
     r = await testRelay({
@@ -257,7 +290,7 @@ describe("backoff after a cut (round 4 H-R1)", () => {
     expect(m.get('relay_offenders{key="ip_hub"}')).toBe(1);
   }, 60_000);
 
-  test("the offender table doubles, caps, forgives a token's first cuts, expires and stays bounded", () => {
+  test("the offender table doubles, caps, honours grace strikes, expires and stays bounded", () => {
     const t = new OffenderTable({ baseMs: 100, maxMs: 1_000, ttlMs: 500, maxEntries: 3 });
     expect(t.strike("a", 0)).toBe(100);
     expect(t.strike("a", 0)).toBe(200);
@@ -273,10 +306,10 @@ describe("backoff after a cut (round 4 H-R1)", () => {
     expect(t.retryAfter("a", 0)).toBe(0); // least recently cut evicted
     t.sweep(10_000);
     expect(t.size).toBe(0);
-    const tokens = new OffenderTable({ baseMs: 100, graceStrikes: 2 });
-    expect(tokens.strike("tok", 0)).toBe(0);
-    expect(tokens.strike("tok", 0)).toBe(0);
-    expect(tokens.strike("tok", 0)).toBe(100);
+    const graced = new OffenderTable({ baseMs: 100, graceStrikes: 2 });
+    expect(graced.strike("203.0.113.1|vpd_a", 0)).toBe(0);
+    expect(graced.strike("203.0.113.1|vpd_a", 0)).toBe(0);
+    expect(graced.strike("203.0.113.1|vpd_a", 0)).toBe(100);
   });
 });
 
@@ -321,10 +354,10 @@ async function firstStatus(hub: string, headers: Record<string, string> = {}): P
   return status.code;
 }
 
-describe("backoff keys (round 4 re-review)", () => {
+describe("backoff keys: per (IP, hub), never per token or per IP alone", () => {
   const SHARED = "shared-viewer-token-0123456789";
 
-  // HIGH: tokenAdmission gives every viewer the same token. Cuts from three IPs on one slow hub must not lock a
+  // tokenAdmission gives every viewer the same token. Cuts from three IPs on one slow hub must not lock a
   // fresh honest viewer out of a different, healthy hub (or out of the slow hub from a new IP).
   test("cuts on a slow hub from three IPs never lock out a fresh viewer sharing the token", async () => {
     r = await testRelay({
@@ -341,7 +374,7 @@ describe("backoff keys (round 4 re-review)", () => {
     expect(await firstStatus(slow.hub, { ...auth, "x-forwarded-for": "198.51.100.8" })).toBe("relay.hub_online");
   }, 60_000);
 
-  // MEDIUM: one office or CGNAT address. A cut on one hub never touches another hub, and the first cut is forgiven.
+  // One office or CGNAT address: A cut on one hub never touches another hub, and the first cut is forgiven.
   test("backoff is per (IP, hub) with one forgiven cut: a shared IP still reaches healthy hubs", async () => {
     r = await testRelay({
       admission: tokenAdmission({ token: SHARED }),
@@ -360,8 +393,8 @@ describe("backoff keys (round 4 re-review)", () => {
   }, 60_000);
 });
 
-describe("gated hubs over time (round 4 re-review L1-L3)", () => {
-  // L1: a daemon that keeps draining, however slowly, is not shed for staying gated past slowDaemonMs. Served over
+describe("gated hubs over time", () => {
+  // A daemon that keeps draining, however slowly, is not shed for staying gated past slowDaemonMs. Served over
   // a unix socket (small fixed kernel buffers; loopback TCP autotuning swallows megabytes in one lump), and on a
   // fake clock, so the gate spans exactly two half periods with real drain progress between them.
   test("a daemon that keeps draining stays gated past slowDaemonMs and is not shed; every frame arrives", async () => {
@@ -468,8 +501,8 @@ describe("gated hubs over time (round 4 re-review L1-L3)", () => {
     }
   }, 60_000);
 
-  // Round 4 re-review (b) MEDIUM: on TLS, the socket's write queue only drops when Node's whole batched write
-  // completes, so a wss daemon draining steadily looked stuck and was shed. A real TLS relay, a daemon reading about
+  // On TLS, the socket's write queue only drops when Node's whole batched write completes, so measured there a wss
+  // daemon draining steadily would look stuck and be shed. A real TLS relay, a daemon reading about
   // 320 KB/s for over three slow-daemon periods: it must stay connected and get every frame. (Loopback TCP opens the
   // window in lumps of about 280 KB, every 1.8 s at this rate, so the period is 2.5 s rather than the 10 s default.)
   test("a wss daemon draining slowly stays connected past slowDaemonMs; every frame arrives", async () => {
@@ -590,7 +623,7 @@ describe("gated hubs over time (round 4 re-review L1-L3)", () => {
     }
   }, 90_000);
 
-  // Round 4 re-review (b) LOW: a ping sent just before the gate is answered only after it (the pong waits behind the
+  // A ping sent just before the gate is answered only after it (the pong waits behind the
   // pause or the backlog). When the gate lifts, the heartbeat must not count that against the daemon or the viewers.
   test("when the gate lifts, the daemon and its viewers count as alive for the next heartbeat", async () => {
     r = await testRelay({
@@ -628,7 +661,7 @@ describe("gated hubs over time (round 4 re-review L1-L3)", () => {
     expect(r.relay.stats()).toMatchObject({ daemons: 1, viewers: 2 });
   }, 30_000);
 
-  // L2: viewers paused by the gate still notice their peer is gone, so dead sockets do not hold the hub's slots.
+  // Viewers paused by the gate still notice their peer is gone, so dead sockets do not hold the hub's slots.
   test("dead viewers paused by the gate are noticed and free their hub slots", async () => {
     r = await testRelay({
       limits: { maxBufferedBytes: 64 * 1024, maxViewersPerHub: 4 },
@@ -660,7 +693,7 @@ describe("gated hubs over time (round 4 re-review L1-L3)", () => {
     expect(r.relay.stats().daemons).toBe(1);
   }, 30_000);
 
-  // L3: a viewer the relay itself paused cannot answer pings; it must not be killed for that.
+  // A viewer the relay itself paused cannot answer pings; it must not be killed for that.
   test("paused viewers and a gated daemon outlive missed pings while the gate holds", async () => {
     r = await testRelay({
       limits: { maxBufferedBytes: 64 * 1024, pingIntervalMs: 100 },

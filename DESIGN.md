@@ -84,11 +84,11 @@ src/index.ts         public exports
 src/relay.ts         createRelay: hub registry, connection multiplexing, backpressure, ping, metrics
 src/register.ts      challenge, X25519 proof check (node:crypto)
 src/admission.ts     tokenAdmission (constant-time compare over SHA-256 digests), openAdmission
-src/http.ts          /health, /metrics (admin token), 404 (ported split from owner-wip/2026 fc572ee)
-src/upgrade.ts       upgrade pipeline: rate limit, caps, path, auth, admit (same commit)
-src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter (kept from the hosted relay),
+src/http.ts          /health, /metrics (admin token), 404
+src/upgrade.ts       upgrade pipeline: rate limit, caps, path, auth, admit
+src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter per IP,
                      OffenderTable: backoff per (IP, hub) for cut viewers
-src/security.ts      trusted proxy IP resolution (now walked from the right), constant-time compare (kept)
+src/security.ts      client IP behind trusted proxies (X-Forwarded-For read from the right), constant-time compare
 src/frames.ts        daemon socket binary framing
 src/errors.ts        close codes, RelayError
 src/cli.ts, bin.ts   viewport-relay
@@ -104,7 +104,7 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
 | Redis backplane and cross-relay redirects | Tied to the hosted workspace model and the old frames. Multi-instance is Planned behind a `Backplane` interface; history keeps the code |
 | Old frames (`relay_key_exchange_*`, `relay_pairing_*`, `e2ee` v2, session-events plaintext fan-out, presence) | Bound to the old, unsound E2EE and to plaintext session events. Replaced by wire v1 |
 | Managed executor proxy (`viewport.worker_transport.*`) | Hosted |
-| Product-event hub (owner-wip/2026 21654e2) | Hosted invalidation channel; its patterns (read-only viewer, caps, fail closed) inform limits |
+| Product-event hub | Hosted invalidation channel; its patterns (read-only viewer, caps, fail closed) inform limits |
 
 ## 6. Decisions
 
@@ -127,7 +127,8 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     but count against nobody.
   - Hard cap on the daemon socket, retired bytes included: past twice the budget (or retired bytes alone over it)
     viewer traffic is held back and viewer sockets stop being read; under the budget, forwarding resumes. Past four
-    times the budget, or held back without draining `min(64 KiB, budget / 4)` within `slowDaemonMs` (10 s), the
+    times the budget (reachable only when one message exceeds twice the budget, since traffic is held back from
+    there), or held back without draining `min(64 KiB, budget / 4)` within `slowDaemonMs` (10 s), the
     daemon is closed with 4013. Frames go through a relay queue with a 64 KiB write window, so drain progress shows
     on TLS as well as TCP. A daemon that keeps draining, however slowly, is never shed. A dead daemon is found by
     ping.
@@ -161,7 +162,7 @@ Bob = relay ephemeral). All hex.
 
 ## Build status
 
-- [x] Wire v1 relay side: registration proof, viewer attach, multiplexing, hub replacement (branch `m5/wire-v1`)
+- [x] Wire v1 relay side: registration proof, viewer attach, multiplexing, hub replacement
 - [x] Admission (token, open, custom), HTTP split, `viewport-relay` CLI with TLS and limit overrides
 - [x] Limits and backpressure: caps, upgrade rate, per-viewer accounting, daemon socket hard cap, drain-rate
       shedding on TCP and TLS, backoff per (IP, hub)
@@ -173,5 +174,5 @@ Bob = relay ephemeral). All hex.
       by SHA); `image.yml` manual only, push off by default
 - [x] Repo hygiene: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, CHANGELOG, issue and PR templates
 - [ ] Dockerfile builds and runs (moved to pnpm, never built)
-- [ ] Adversarial review signed off as clean (round 4 findings are fixed)
+- [ ] Adversarial security review of the limits signed off as clean
 - [ ] docs.getviewport.com/relay pages checked against this build (some still describe the hosted-era Redis backplane)

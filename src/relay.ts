@@ -658,9 +658,9 @@ class RelayServer implements Relay {
   /**
    * Hard cap on a daemon socket's buffer, cut viewers' bytes (`retired`) included: past twice the budget, or while
    * `retired` alone exceeds the budget, no viewer frame is forwarded and every viewer socket of the hub stops being
-   * read (gated). Below the budget again, forwarding resumes. Past four times the budget, or gated without draining
-   * `min(64 KiB, budget / 4)` within `slowDaemonMs`, the daemon socket is closed with relay.slow_consumer: the relay
-   * sheds the hub rather than grow. A daemon that keeps draining, however slowly, is never shed for staying gated.
+   * read (gated). Below the budget again, forwarding resumes. Past four times the budget (reached only when one
+   * message is larger than twice the budget), or gated without draining `min(64 KiB, budget / 4)` within
+   * `slowDaemonMs`, the daemon socket is closed with relay.slow_consumer: the relay sheds the hub rather than grow. A daemon that keeps draining, however slowly, is never shed for staying gated.
    */
   private checkPressure(daemon: DaemonSession): void {
     if (daemon.done || !daemon.hub) return;

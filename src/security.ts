@@ -50,7 +50,7 @@ export function trustedProxyMatcher(entries: readonly string[]): (ip: string) =>
 
 /**
  * The client IP. `X-Forwarded-For` is honoured only when the socket peer is a trusted proxy, and then walked from
- * the right: the first hop that is not itself a trusted proxy is the client. Taking the leftmost entry (as 0.1 did)
+ * the right: the first hop that is not itself a trusted proxy is the client. Taking the leftmost entry instead
  * would let a client pick its own IP, and with it its rate limit bucket.
  */
 export function resolveClientIp(

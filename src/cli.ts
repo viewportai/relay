@@ -35,7 +35,7 @@ const list = (value: string | undefined) =>
     .map((v) => v.trim())
     .filter(Boolean);
 
-export interface CliConfig {
+interface CliConfig {
   relay: RelayOptions;
   listen: ListenOptions;
 }

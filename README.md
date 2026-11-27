@@ -121,8 +121,9 @@ binds every registration proof. Every flag has a `VIEWPORT_RELAY_*` environment 
   HTTP 429 past twice that); connections are capped at 2,000 in total, 50 per IP and 64 viewers per hub; messages
   at 65,600 bytes; each socket's buffer at 4 MiB. The daemon socket is shared by every viewer of its hub, so its
   buffer is accounted per viewer: the viewer holding the largest share over its fair share is cut (4013), never
-  the daemon for a viewer's traffic. Past twice the budget, viewer traffic is held back; past four times, or
-  without draining at least `min(64 KiB, budget / 4)` in 10 s, the daemon socket is closed. Drain progress is
+  the daemon for a viewer's traffic. Past twice the budget, viewer traffic is held back; past four times (only
+  possible when one message exceeds twice the budget), or without draining at least `min(64 KiB, budget / 4)` in
+  10 s, the daemon socket is closed. Drain progress is
   measured through a 64 KiB write window, so it shows on TCP and TLS alike. A viewer cut for not reading backs off
   per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
 - **Known limits.** State is in memory in one process: a restart drops every connection and clients reconnect.

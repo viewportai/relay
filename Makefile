@@ -1,4 +1,4 @@
-# One task interface (FOUNDATIONS 10.2). `make check` runs everything in order.
+# One task interface. `make check` runs everything in order.
 PNPM := corepack pnpm
 .PHONY: setup fix lint types test build examples docs contract check
 

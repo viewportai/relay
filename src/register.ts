@@ -14,8 +14,8 @@ import { RelayError } from "./errors.js";
 
 /** HKDF salt for the registration key (wire 6.1). Used for nothing else. */
 export const REGISTER_SALT = "viewport.relay/v1 register";
-export const KEY_BYTES = 32;
-export const NONCE_BYTES = 32;
+const KEY_BYTES = 32;
+const NONCE_BYTES = 32;
 export const HUB_ID = /^vpd_[a-z2-7]{26}$/;
 
 const PKCS8_X25519_PREFIX = Buffer.from("302e020100300506032b656e04220420", "hex");
@@ -87,7 +87,7 @@ export function decodeB64Url(text: unknown, length: number): Buffer | undefined 
   return bytes;
 }
 
-export const x25519PublicKey = (raw: Uint8Array): KeyObject =>
+const x25519PublicKey = (raw: Uint8Array): KeyObject =>
   createPublicKey({ key: { kty: "OKP", crv: "X25519", x: Buffer.from(raw).toString("base64url") }, format: "jwk" });
 
 export const x25519PrivateKey = (raw: Uint8Array): KeyObject =>
@@ -96,7 +96,7 @@ export const x25519PrivateKey = (raw: Uint8Array): KeyObject =>
 export const rawPublicKey = (key: KeyObject): Buffer =>
   Buffer.from((key.type === "private" ? createPublicKey(key) : key).export({ format: "jwk" }).x as string, "base64url");
 
-export interface RegisterProofInput {
+interface RegisterProofInput {
   nonce: Uint8Array;
   relayKey: Uint8Array;
   daemonKey: Uint8Array;
@@ -149,7 +149,7 @@ export function createChallenge(): Challenge {
   return { privateKey, relayKey, nonce, message };
 }
 
-export type RegisterResult =
+type RegisterResult =
   | { ok: true; hub: string; daemonKey: Buffer; name?: string }
   | { ok: false; reason: "malformed" | "non_canonical_key" | "bad_proof" };
 

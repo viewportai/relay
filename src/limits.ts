@@ -50,7 +50,7 @@ export function resolveLimits(overrides: Partial<RelayLimits> = {}): RelayLimits
   return limits;
 }
 
-export type RateDecision = { allowed: true } | { allowed: false; retryAfterMs: number; overBy: number };
+type RateDecision = { allowed: true } | { allowed: false; retryAfterMs: number; overBy: number };
 
 interface Bucket {
   count: number;
@@ -58,7 +58,7 @@ interface Bucket {
 }
 
 /**
- * Fixed window counter per key (kept from 0.1). Least recently used buckets are evicted past `maxBuckets`, so a
+ * Fixed window counter per key; the relay keys it by client IP to limit upgrades. Least recently used buckets are evicted past `maxBuckets`, so a
  * flood of distinct keys cannot grow memory without bound.
  */
 export class FixedWindowRateLimiter {
@@ -115,7 +115,7 @@ export interface BackoffOptions {
   graceStrikes: number;
 }
 
-export const DEFAULT_BACKOFF: Readonly<BackoffOptions> = Object.freeze({
+const DEFAULT_BACKOFF: Readonly<BackoffOptions> = Object.freeze({
   baseMs: 2_000,
   maxMs: 5 * 60_000,
   ttlMs: 10 * 60_000,
@@ -133,7 +133,7 @@ interface Offense {
  * the key's next upgrades are refused. Bounded: least recently cut keys are evicted past `maxEntries`, and a key
  * expires `ttlMs` after its block ends, so a clean reconnect after that starts from zero.
  *
- * Accepted trade-off (round 4 review): someone able to get cut from more than `maxEntries` distinct (IP, hub) keys
+ * Accepted trade-off: someone able to get cut from more than `maxEntries` distinct (IP, hub) keys
  * can evict an older offender early, which then reattaches without waiting. Memory stays bounded, and the daemon
  * socket's hard cap, not this table, is what bounds the relay's buffers; backoff only slows the cycle.
  */

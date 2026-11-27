@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { sha256 } from "./security.js";
 
-export interface HttpHost {
+interface HttpHost {
   /** SHA-256 of the admin token. Without it `/metrics` does not exist. */
   adminDigest: Buffer | undefined;
   renderMetrics(): string;
