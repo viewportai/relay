@@ -265,6 +265,43 @@ describe("limits (wire 6.3)", () => {
     }, 30_000);
   }
 
+  // A replaced daemon socket still holds a viewer's unflushed frames. They are retired on the old socket, so the
+  // viewer starts the new one at zero, and their late write callbacks never push its count below zero.
+  test("on hub replacement each viewer's queued bytes are retired on the old socket and start at zero", async () => {
+    r = await testRelay({ limits: { maxBufferedBytes: 400 * 1024 } });
+    const key = daemonKey();
+    const first = await r.daemon({ key });
+    const viewer = await r.viewer(key.hub);
+    await viewer.online();
+    const { conn } = await first.nextOpen();
+    const sessions = (
+      r.relay as unknown as {
+        sessions: Set<{ kind: string; conn?: number; queued?: number; retired?: number; hub?: unknown }>;
+      }
+    ).sessions;
+    const viewerSession = () => [...sessions].find((s) => s.kind === "viewer")!;
+    pause(first.ws);
+    const chunk = Buffer.alloc(32 * 1024, 7);
+    for (let i = 0; i < 2_000 && (viewerSession().conn !== conn || viewerSession().queued! < 150 * 1024); i++) {
+      viewer.send(chunk);
+      await sleep(2);
+    }
+    const before = viewerSession().queued!;
+    expect(before).toBeGreaterThanOrEqual(150 * 1024);
+    const second = await r.daemon({ key });
+    expect(await viewer.nextStatus()).toBe("relay.hub_offline");
+    expect(await viewer.nextStatus()).toBe("relay.hub_online");
+    await second.nextOpen();
+    expect(viewerSession().queued).toBe(0);
+    first.ws.terminate(); // the old socket's pending writes now fail and settle
+    await until(() => r.relay.stats().daemons === 1 && r.relay.stats().connections === 2);
+    await sleep(50);
+    expect(viewerSession().queued).toBe(0);
+    viewer.send(Buffer.from("after"));
+    expect((await second.nextFrame()).body.toString()).toBe("after");
+    expect(viewerSession().queued).toBeGreaterThanOrEqual(0);
+  }, 30_000);
+
   test("per-IP cap: the next socket hears rate_limited with retry_after_ms, then 4008", async () => {
     r = await testRelay({ limits: { maxConnectionsPerIp: 2 } });
     const hub = daemonKey().hub;

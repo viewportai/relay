@@ -112,10 +112,13 @@ interface ViewerSession extends Session {
   ipHash: string;
   /** The conn id on the hub's current daemon socket, while online. */
   conn: number | undefined;
-  /** Bytes of this viewer's frames written to the daemon socket and not yet flushed: its share of the buffer. */
+  /** Bytes of this viewer's frames written to `queuedOn` and not yet flushed: its share of that socket's buffer. */
   queued: number;
-  /** Set once this viewer is cut: its frames still flushing are subtracted from that daemon's `retired`. */
-  retiredOn: DaemonSession | undefined;
+  /**
+   * The daemon socket `queued` counts against. Unset once the viewer is retired from it (cut, gone, channel closed,
+   * hub replaced or offline): frames still flushing there are then subtracted from that daemon's `retired` instead.
+   */
+  queuedOn: DaemonSession | undefined;
   /** Messages read while the daemon socket was gated, sent in order once it drains. */
   held: Buffer[];
   heldBytes: number;
@@ -581,6 +584,8 @@ class RelayServer implements Relay {
       // Same key proved again (a daemon restart): the old socket goes, its viewers' channels are dead.
       this.count("relay_registrations_total", { result: "replaced" });
       this.ungate(previous, false);
+      // Their frames still on the old socket belong to nobody; each viewer starts the new socket at zero.
+      for (const viewer of [...previous.conns.values()]) this.retire(previous, viewer);
       this.discardOutbox(previous);
       previous.hub = undefined;
       previous.conns.clear();
@@ -605,6 +610,7 @@ class RelayServer implements Relay {
   private dropDaemon(session: DaemonSession, code?: number): void {
     const hub = session.hub;
     this.ungate(session, false);
+    for (const viewer of [...session.conns.values()]) this.retire(session, viewer);
     this.discardOutbox(session);
     session.hub = undefined;
     session.conns.clear();
@@ -653,7 +659,7 @@ class RelayServer implements Relay {
       ipHash: createHmac("sha256", this.ipSalt).update(hubId).update("\0").update(ip).digest("hex"),
       conn: undefined,
       queued: 0,
-      retiredOn: undefined,
+      queuedOn: undefined,
       held: [],
       heldBytes: 0,
     };
@@ -684,9 +690,10 @@ class RelayServer implements Relay {
     if (this.shed(daemon) === session) return;
     const frame = encodeFrame(OP.data, session.conn, data);
     session.queued += frame.byteLength;
+    session.queuedOn = daemon;
     this.sendToDaemon(daemon, frame, () => {
-      session.queued -= frame.byteLength;
-      if (session.retiredOn) session.retiredOn.retired -= frame.byteLength;
+      if (session.queuedOn === daemon) session.queued -= frame.byteLength;
+      else daemon.retired -= frame.byteLength;
       if (daemon.gatedSince !== undefined) this.checkPressure(daemon);
     });
     this.shed(daemon);
@@ -904,9 +911,12 @@ class RelayServer implements Relay {
    * against nobody, so the viewers left are never cut for them.
    */
   private retire(daemon: DaemonSession, viewer: ViewerSession): void {
-    if (viewer.conn !== undefined) daemon.conns.delete(viewer.conn);
-    daemon.retired += viewer.queued;
-    viewer.retiredOn = daemon;
+    if (viewer.conn !== undefined && daemon.conns.get(viewer.conn) === viewer) daemon.conns.delete(viewer.conn);
+    if (viewer.queuedOn === daemon) {
+      daemon.retired += viewer.queued;
+      viewer.queued = 0;
+      viewer.queuedOn = undefined;
+    }
   }
 
   /**

@@ -3,8 +3,8 @@ import type { Duplex } from "node:stream";
 import type { WebSocket, WebSocketServer } from "ws";
 import type { Admission, AdmissionResult, Role } from "./admission.js";
 import { CLOSE, CLOSE_REASON } from "./errors.js";
-import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
 import { requestPath } from "./http.js";
+import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
 import { HUB_ID } from "./register.js";
 import { isTokenChars, limitKey, resolveClientIp } from "./security.js";
 
