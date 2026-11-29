@@ -1,7 +1,7 @@
 <!--
 Vendored wire contract. Do not edit; run scripts/refresh-daemon-wire.sh <daemon-checkout>.
 source: viewportai/daemon (m5/refactor)
-commit: 00539b2c829cdcb21ae6820e09924fc3bce9afb9
+commit: bdb12c0220d3f541f92666f5c34e999eacac3ef1
 path: docs/reference/wire-protocol.mdx
 Everything after the closing line of this comment is that file, byte for byte.
 -->
@@ -102,9 +102,9 @@ whose keys children cannot read (section 7). `peer.leave` is for peers only, sin
 | `session.resize` | `session_id`, `cols` (1-1000), `rows` (1-1000) | `{}` | controller |
 | `session.interrupt` | `session_id` | `{}` | controller |
 | `session.stop` | `session_id`, `grace_ms?` (default 2000) | `{ session: SessionInfo }` once stopped | controller |
-| `approval.respond` | `approval_id`, `decision: "allow" \| "deny"`, `reason?`, `updated_input?`, `actor?`, `action_digest?` | `{ approval_id, decision, resolved_by }` | controller |
+| `approval.respond` | `approval_id`, `decision: "allow" \| "deny"`, `reason?`, `updated_input?`, `actor?`, `action_digest` (required to allow) | `{ approval_id, decision, resolved_by }` | controller |
 | `approval.get` | `approval_id`, `offset?` (bytes, default 0) | `{ approval_id, action_digest, total_bytes, offset, chunk_b64, more }`: the full action, in chunks (3.8) | viewer |
-| `pair.offer` | `role?` (default `controller`), `ttl_ms?` (default 600000, 30000 to 3600000), `relay_url?`, `direct_url?`, `name?`, `watch?`, `confirm?` | `{ offer_id, link, expires_at }` | owner |
+| `pair.offer` | `role?` (default `controller`), `ttl_ms?` (default 600000, 30000 to 3600000), `relay_url?`, `direct_url?`, `name?`, `watch?`, `confirm?`, `console_home?` (local socket only) | `{ offer_id, link, expires_at }` | owner |
 | `pair.confirm` | `offer_id`, `peer_id`, `confirmed: boolean` | `{}`; fails with `daemon.pair_offer_invalid` when this connection has no such question open | owner |
 | `peers.list` | none | `{ peers: PeerInfo[] }` | owner |
 | `peers.revoke` | `peer_id` | `{}` and every open channel of that peer is closed | owner |
@@ -113,7 +113,9 @@ whose keys children cannot read (section 7). `peer.leave` is for peers only, sin
 
 `hello` is optional: the Noise handshake payload already carries the client's name and version. Its result also
 carries `child_isolation: "home" | "none"` (section 7), so a viewer can warn when children could read the daemon's
-home. A daemon picks the
+home, and, under `"home"` with a working sandbox, `isolation?: string[]`: the absolute, realpath-resolved read-deny
+roots that hold viewer and Console secrets (the daemon home, every known Console home, `~/.viewport/viewer`). A
+Console can check that its own home is listed before it trusts the daemon with its key. A daemon picks the
 first entry of `protocols` it speaks and fails with `daemon.invalid_request` if there is none.
 
 `session.start`: `command` and `args` are the program and its arguments for the `command` runner (`args` are extra
@@ -241,7 +243,8 @@ Size: an encoded `SessionInfo` is at most 24 KiB, so `session.updated`, `session
 `session.subscribe` results always fit. To get there the daemon shapes it, in order: `pending_approvals` keeps at
 most the 8 oldest entries, with `pending_approvals_count` giving the total when there are more; inside
 `SessionInfo`, an entry inlines `action.args` only up to 2 KiB of JCS (otherwise `args: {}` and
-`args_truncated: true`, the digest unchanged) and cuts `reason` to 1024 code points; then `error.message`, `name`
+`args_truncated: true`, the digest unchanged; `action_digest` is always present, and it is what an allow echoes)
+and cuts `reason` to 1024 code points; then `error.message`, `name`
 and `cwd` are cut to 1024 code points; then `attributes` is dropped with `attributes_truncated: true`. If it is still over 24 KiB, the remaining strings
 are cut to 128 code points, `error.details` is dropped, and `pending_approvals` keeps fewer entries (at least one
 while any is open), with `pending_approvals_count` giving the total. The full
@@ -309,8 +312,10 @@ The approvals hook is how a human (or a policy engine such as Viewport HITL) dec
    that ends first resolves its open approvals as `deny` with `resolved_by: "session_ended"`.
 6. `updated_input` replaces the tool input when the runner supports it (`capabilities.updated_input`; Claude Code
    does). Runners that do not reject it with `daemon.updated_input_unsupported` and the approval stays open.
-7. `action_digest` binds a decision to what the human saw. When `approval.respond` carries one and it differs from
-   the approval's digest, the daemon fails with `daemon.approval_action_mismatch` and the approval stays open.
+7. `action_digest` binds a decision to what the human saw. Every `allow` must carry it: an allow without it, or
+   with one that differs from the approval's digest, fails with `daemon.approval_action_mismatch` and the approval
+   stays open. A `deny` may leave it out (when given, it must match). The viewer echoes the `action_digest` from
+   `pending_approvals`, `approval_requested` or `approval.get`; it never needs to compute one.
    The digest is `"sha256:"` + lowercase hex of SHA-256 over the JCS (RFC 8785) encoding of the full action
    `{ tool_name, args, call_id? }`.
 8. `actor` (at most 128 characters, the same character rules as peer names) is who the viewer says decided, for
@@ -320,9 +325,9 @@ The approvals hook is how a human (or a policy engine such as Viewport HITL) dec
    `pending_approvals` carry `args: {}` and `args_truncated: true`, with the digest of the full action.
    `approval.get` returns the JCS encoding of the full action in chunks of at most 32 KiB (`chunk_b64`, from byte
    `offset`, `more` until `offset + chunk length = total_bytes`). The viewer joins the chunks, parses them, checks the
-   digest, and shows and answers it like any other approval. An answer to a truncated action must carry
-   `action_digest`; without it the daemon fails with `daemon.approval_action_mismatch`, so nobody approves args
-   they never saw. `approval.get` works for open approvals and for
+   digest, and shows and answers it like any other approval. Because every allow carries the digest of the whole
+   action (step 7), nobody approves args they never saw: not args over 16 KiB, not args a `SessionInfo` blanked
+   from 2 KiB (3.6), not a `tool_name` or `call_id` an event cut (3.7). `approval.get` works for open approvals and for
    resolved ones whose session is still stored; otherwise it fails with `daemon.approval_not_found`.
 
 ## 4. L2: channel
@@ -422,6 +427,12 @@ viewport://pair#v=1&k=...&o=...&s=...&r=...&t=...&d=...&n=...
   local `hello` reported. This is safe because the local socket lives in the daemon home: only the same OS user
   can create or reach it, and children can neither read the token nor stand in for the socket (section 7). The daemon's config `local_pairing: false` makes `pair.offer` over the local socket fail with
   `daemon.forbidden` for operators who want pairing only from the CLI.
+- Console's home (section 7): the Console sends `console_home`, the absolute path of its home, in that local
+  `pair.offer`. The daemon resolves it by realpath, requires an existing directory (never `/`, a home directory or
+  an ancestor of one), adds it to the children's read-deny roots before the offer exists, and keeps it in
+  `<home>/console-homes.json` (0600) so it stays denied after a restart. It only ever adds a deny root. Anything
+  else fails with `daemon.invalid_request` and changes nothing. A channel peer (direct or relay) that sends
+  `console_home` gets `daemon.forbidden`. Children already running keep the policy they started with.
 - Offers expire and are single use. There is no failed-attempt lockout: the secret is 256 bits, so guessing is
   hopeless, and the `offer_id` travels in the clear in the preamble, so a lockout would let anyone who sees it (a
   relay, a shoulder surfer) block pairing.
@@ -590,11 +601,14 @@ HTTP: `GET /health` returns `{ "ok": true }`. `GET /metrics` (Prometheus) requir
   and sandboxed children cannot reach the home at all. It requires the token and rejects any request with an
   `Origin` header (browsers must use the Direct path). Direct and Relay need no such protection: the viewer
   authenticates the daemon's key in the Noise handshake, so whoever answers on a port proves nothing.
-- Child processes get a scrubbed environment (no `VIEWPORT_*` secrets, no relay token).
+- Child processes get a scrubbed environment (no `VIEWPORT_*` variables, nothing that holds a daemon secret such as
+  the relay token). The `viewport-daemon` CLI passes only a minimal set (`PATH`, `HOME`, locale, terminal and
+  similar) plus names given with `--env-allow`; `claude-code` children also get Claude Code's auth variables.
 - Trust boundary: the daemon trusts its OS user, not its children. By default (`child_isolation: "home"`) every
   child runs in an OS sandbox (`sandbox-exec` on macOS, `bwrap` on Linux) with these rules:
   - No reads or writes of key material: the daemon home (by realpath, including a `VIEWPORT_HOME` override),
-    Console's home, `~/.viewport/viewer`, and the browser profile directories where a browser viewer keeps its
+    Console's home (`~/.viewport/console`, `VIEWPORT_CONSOLE_HOME`, and every home a Console named in a local
+    `pair.offer`, 5.2), `~/.viewport/viewer`, and the browser profile directories where a browser viewer keeps its
     peer key (Chrome, Chromium, Edge, Brave, Firefox and Safari profile roots on that OS; the list is in the
     daemon's sandbox profile and extensible in config). Without that last rule a child could read a web
     Console's "non-extractable" key from the browser's disk store and answer approvals as Console.
@@ -636,3 +650,12 @@ Additive changes since the first `v1` draft:
 - `SessionInfo.terminal` (3.6): whether the session runs in a PTY (`true`) or over pipes (`false`), as the runner
   actually started it. Optional: agent runners and records written before it leave it out, and a viewer that does
   not know it ignores it.
+- `pair.offer` `console_home` (3.3, 5.2): local socket only. The daemon denies that directory to children from then
+  on and across restarts. An older daemon ignores the unknown field, so a Console that needs the guarantee checks
+  `hello.isolation`.
+- `hello.isolation` (3.3, 7): the absolute, realpath-resolved read-deny roots holding viewer and Console secrets,
+  under `child_isolation: "home"` with a working sandbox. Optional: older daemons leave it out and older clients
+  ignore it. The relay repo vendors this document (`scripts/refresh-daemon-wire.sh`) and needs the same sync.
+- Breaking for clients, within v1 before its first release: `approval.respond` with `decision: "allow"` requires
+  `action_digest` at every size (3.8 step 7). It was required only above 16 KiB, which let an allow approve args a
+  `SessionInfo` had shown as `{}`. Clients echo the digest the daemon already sends.
