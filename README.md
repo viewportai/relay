@@ -42,7 +42,8 @@ stats    {"hubs":1,"daemons":1,"pendingDaemons":0,"viewers":1,"connections":2}
 
 Packages are not on npm yet; install from source:
 
-Node 22 or newer (22.6 or newer to run the examples); the Makefile runs pnpm through corepack, which ships with Node.
+Node 22.18 or later to build from source: the pinned tsup needs it, and the Makefile runs pnpm through the corepack
+that ships with Node. The built relay runs on Node 22 or newer.
 
 ```bash
 git clone https://github.com/viewportai/relay.git && cd relay
@@ -166,7 +167,8 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 The relay is the only network service in the collection, and it is optional: a viewer can also reach a daemon
 directly. It implements section 6 of the wire contract
 ([`docs/reference/wire-protocol.mdx`](docs/reference/wire-protocol.mdx)), kept byte-identical to the daemon's
-copy, which is the source; `make check` diffs them when both repos sit side by side.
+copy, which is the source. `make check` diffs them only locally, when both repos sit side by side (`../daemon`); CI
+runs `make contract-remote`, which fetches the daemon's copy at the commit pinned in the Makefile and compares.
 
 | Package | What it is | With the relay |
 |---|---|---|

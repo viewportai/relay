@@ -30,3 +30,31 @@ jobs:
       - run: corepack enable
       - run: make setup
       - run: make check
+
+  # The wire contract copy must equal the daemon's (the source) at the commit pinned in the Makefile.
+  contract:
+    name: wire contract matches the daemon's
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: make contract-remote
+
+  # Build on current Node 22, then run the built package (every example, against dist/) on the runtime minimum
+  # from package.json engines. Corepack before Node 22.14 has outdated registry keys, hence the upgrade first.
+  floor:
+    name: examples on Node 22.0.0 (runtime minimum)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: corepack enable
+      - run: make setup
+      - run: corepack pnpm exec tsup
+      - run: make examples-js
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.0.0
+      - run: npm i -g corepack@0.36.0
+      - run: node --version && node scripts/run-examples.mjs .examples-js

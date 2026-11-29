@@ -212,8 +212,9 @@ Bob = relay ephemeral). All hex.
 - [x] Tests: 120 in 9 files; coverage 96.7% statements, 93.9% branches. The daemon's `connectRelay` and viewer
       client pass against this build (`test/relay/real-relay.test.ts` in the daemon repo, side by side, not in CI)
 - [x] Examples: 5, keyless, run by `make examples`; `make docs` keeps README and DESIGN fences equal to example regions
-- [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22 and 24 (actions not yet pinned
-      by SHA); `image.yml` manual only, push off by default
+- [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22 and 24, the examples against
+      `dist/` on Node 22.0.0 (the runtime minimum), and the wire contract against the daemon's at a pinned commit
+      (actions not yet pinned by SHA); `image.yml` manual only, push off by default
 - [x] Repo hygiene: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, CHANGELOG, issue and PR templates
 - [ ] Dockerfile builds and runs (moved to pnpm, never built)
 - [ ] Adversarial security review of the limits signed off as clean

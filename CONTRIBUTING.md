@@ -6,11 +6,12 @@ wire contract, so behavior on the wire is deliberate and pinned by tests.
 
 ## Setup
 
-Requirements: Node 22 or newer. pnpm runs through corepack, which ships with Node.
+Requirements: Node 22.18 or later (the pinned tsup needs it). pnpm runs through the corepack that ships with Node.
+The built package itself runs on Node 22 or newer; CI runs the examples against `dist/` on Node 22.0.0.
 
 ```sh
 make setup     # corepack pnpm install
-make check     # lint, types, tests with coverage, build + publint + attw, contract diff, examples, docs
+make check     # lint, types, tests with coverage, build + publint + attw, contract diff (local), examples, docs
 ```
 
 Single steps: `make lint`, `make types`, `make test`, `make build`, `make examples`, `make docs`, and `make fix`
@@ -32,7 +33,10 @@ example; `make docs` checks it, so the README never shows code that does not run
 ## The wire contract
 
 `docs/reference/wire-protocol.mdx` is a copy of the daemon's, which is the source. Change it in the daemon repo
-first, then copy it here byte for byte. With both repos side by side (`../daemon`), `make contract` diffs them.
+first, then copy it here byte for byte. `make contract` is local only: with both repos side by side (`../daemon`)
+it diffs them, and without `../daemon` it skips. CI runs `make contract-remote` instead, which fetches the daemon's
+copy at `DAEMON_WIRE_REF` (pinned in the Makefile) and fails on any difference, so bump that ref, to a daemon commit
+that is pushed, with every contract change.
 
 ## Rules
 
