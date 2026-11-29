@@ -3,10 +3,10 @@
 All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows semantic versioning.
 
-## [0.1.0] - Unreleased
+## [0.1.0] - 2026-11-29
 
 The relay rewritten as a standalone, self-hosted service implementing section 6 of the Viewport wire contract v1.
-Nothing here is published yet.
+Released on npm as `@viewportai/relay` 0.1.0.
 
 ### Added
 

@@ -279,7 +279,7 @@ shaped by what I learned leading an agent platform in production.
 
 ## Status
 
-v0.1, released as `@viewportai/relay` 0.1.0.
+v0.1.0, released 2026-11-29 on npm as `@viewportai/relay`; see CHANGELOG for known limits.
 
 | Area | Status |
 |---|---|

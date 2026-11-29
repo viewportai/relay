@@ -2,7 +2,7 @@
 
 > Preview: v0.1.0 is a preview release. The wire contract may change in 0.1.x; see Known limits.
 
-Status: v0.1.0, unreleased. Wire contract: `docs/reference/wire-protocol.mdx` (copy of the daemon's,
+Status: v0.1.0, released 2026-11-29. Wire contract: `docs/reference/wire-protocol.mdx` (copy of the daemon's,
 which is the source; `make check` diffs them when both repos sit side by side).
 
 ## 0. What it is
