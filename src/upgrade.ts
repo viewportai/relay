@@ -4,6 +4,7 @@ import type { WebSocket, WebSocketServer } from "ws";
 import type { Admission, AdmissionResult, Role } from "./admission.js";
 import { CLOSE, CLOSE_REASON } from "./errors.js";
 import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
+import { requestPath } from "./http.js";
 import { HUB_ID } from "./register.js";
 import { isTokenChars, limitKey, resolveClientIp } from "./security.js";
 
@@ -104,9 +105,13 @@ function rejectWithClose(
  */
 export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, socket: Duplex, head: Buffer) {
   socket.on("error", () => socket.destroy());
-  const url = new URL(req.url ?? "/", "http://relay.invalid");
-  const role: Role | undefined =
-    url.pathname === "/v1/daemon" ? "daemon" : url.pathname === "/v1/viewer" ? "viewer" : undefined;
+  const path = requestPath(req.url);
+  if (path === undefined) {
+    host.count("relay_upgrades_total", { role: "none", result: "bad_request" });
+    return rejectHttp(socket, "400 Bad Request");
+  }
+  const url = new URL(req.url ?? "/", "http://relay.invalid"); // parses: requestPath just did
+  const role: Role | undefined = path === "/v1/daemon" ? "daemon" : path === "/v1/viewer" ? "viewer" : undefined;
   if (!role) {
     host.count("relay_upgrades_total", { role: "none", result: "not_found" });
     return rejectHttp(socket, "404 Not Found");

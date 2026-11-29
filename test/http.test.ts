@@ -1,4 +1,7 @@
+import { createServer, type Server } from "node:http";
+import net from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
+import { requestPath } from "../src/http.js";
 import { createRelay, openAdmission, type Relay } from "../src/index.js";
 import { type TestRelay, testRelay } from "../src/testing/index.js";
 import { ADMIN_TOKEN, raw, until } from "./helpers.js";
@@ -113,6 +116,96 @@ describe("HTTP (wire 6.4)", () => {
     const server = (relay as unknown as { server: import("node:http").Server }).server;
     server.emit("error", Object.assign(new Error("too many open files"), { code: "EMFILE" }));
     expect(errors).toEqual([{ message: "server_error", fields: { code: "EMFILE", error: "too many open files" } }]);
+    await relay.close();
+  });
+});
+
+/** Send raw bytes and resolve with the status line of the answer (or "" if the socket just closes). */
+function rawRequest(port: number, request: string): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const socket = net.connect(port, "127.0.0.1");
+    let data = "";
+    socket.setTimeout(5_000, () => {
+      socket.destroy();
+      reject(new Error("timeout"));
+    });
+    socket.on("data", (chunk) => {
+      data += chunk.toString("latin1");
+    });
+    socket.on("error", () => {});
+    socket.on("close", () => resolve(data.split("\r\n")[0] ?? ""));
+    socket.write(request);
+  });
+}
+
+const BAD_TARGETS = ["//x:99999", "//[", "//%zz", "//a b"];
+const upgradeHeaders =
+  "Host: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n" +
+  "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Protocol: viewport.relay.v1\r\n";
+
+describe("request targets that do not parse", () => {
+  test("requestPath parses or returns undefined, never throws", () => {
+    expect(requestPath("/health?x=1")).toBe("/health");
+    expect(requestPath(undefined)).toBe("/");
+    for (const target of BAD_TARGETS) expect(requestPath(target)).toBeUndefined();
+  });
+
+  test("HTTP and upgrade requests with each target get 400 and the relay stays up", async () => {
+    r = await testRelay();
+    const port = Number(new URL(r.url).port);
+    for (const target of BAD_TARGETS) {
+      expect(await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n`)).toMatch(
+        /^HTTP\/1\.1 400 /,
+      );
+      expect(await rawRequest(port, `GET ${target} HTTP/1.1\r\n${upgradeHeaders}\r\n`)).toMatch(/^HTTP\/1\.1 400 /);
+    }
+    expect((await fetch(`${http(r.url)}/health`)).status).toBe(200);
+  });
+
+  test("handleRequest and handleUpgrade on an embedder's server answer 400 too", async () => {
+    const relay = createRelay({ admission: openAdmission(), publicUrl: "ws://127.0.0.1:1" });
+    const server: Server = createServer((req, res) => relay.handleRequest(req, res));
+    server.on("upgrade", (req, socket, head) => relay.handleUpgrade(req, socket, head));
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as net.AddressInfo).port;
+    try {
+      for (const target of ["//x:99999", "//[", "//%zz"]) {
+        expect(await rawRequest(port, `GET ${target} HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n`)).toMatch(
+          /^HTTP\/1\.1 400 /,
+        );
+        expect(await rawRequest(port, `GET ${target} HTTP/1.1\r\n${upgradeHeaders}\r\n`)).toMatch(/^HTTP\/1\.1 400 /);
+      }
+    } finally {
+      await relay.close();
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("a handler that throws anyway becomes a 500, not a crash", async () => {
+    const errors: string[] = [];
+    const relay = createRelay({
+      admission: openAdmission(),
+      logger: { debug() {}, info() {}, warn() {}, error: (m) => errors.push(m) },
+    });
+    const req = { url: "/health", method: "GET", headers: {} } as never;
+    let status = 0;
+    let body = "";
+    const res = {
+      headersSent: false,
+      writeHead(code: number) {
+        if (code === 200) throw new Error("boom");
+        status = code;
+        return this;
+      },
+      end(text: string) {
+        body = text;
+      },
+    } as never;
+    relay.handleRequest(req, res);
+    expect(status).toBe(500);
+    expect(body).toBe('{"ok":false}');
+    expect(errors).toEqual(["request_failed"]);
     await relay.close();
   });
 });

@@ -304,7 +304,14 @@ class RelayServer implements Relay {
   }
 
   handleRequest(req: IncomingMessage, res: ServerResponse): void {
-    this.requestHandler(req, res);
+    // Never let a request take the process down: whatever slips through is a 500 and a log line.
+    try {
+      this.requestHandler(req, res);
+    } catch (error) {
+      this.logger.error("request_failed", { error: error instanceof Error ? error.message : String(error) });
+      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ ok: false }));
+    }
   }
 
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void {

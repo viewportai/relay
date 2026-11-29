@@ -18,10 +18,23 @@ function bearer(req: IncomingMessage): string | undefined {
   return match?.[1];
 }
 
-/** `/health`, `/metrics` (admin token), and 404 for everything else (wire 6.4). */
+/**
+ * The path of a request target, or undefined when it does not parse (`//x:99999`, `//[`, `//%zz`, `//a b`): the
+ * caller answers 400. `new URL` throws on those, and a throw in a request handler would crash the process.
+ */
+export function requestPath(target: string | undefined): string | undefined {
+  try {
+    return new URL(target ?? "/", "http://relay.invalid").pathname;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `/health`, `/metrics` (admin token), 400 for a target that does not parse, 404 for everything else (wire 6.4). */
 export function createHttpHandler(host: HttpHost): (req: IncomingMessage, res: ServerResponse) => void {
   return (req, res) => {
-    const path = new URL(req.url ?? "/", "http://relay.invalid").pathname;
+    const path = requestPath(req.url);
+    if (path === undefined) return json(res, 400, { ok: false });
     const read = req.method === "GET" || req.method === "HEAD";
     if (path === "/health") {
       if (!read) return json(res, 405, { ok: false }, { allow: "GET, HEAD" });
