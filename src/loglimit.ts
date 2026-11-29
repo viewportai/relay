@@ -4,7 +4,7 @@ export const LOG_WINDOW_MS = 60_000;
 const DEFAULT_MAX_KEYS = 256;
 const OVERFLOW = "*";
 
-export type LimitedLevel = "warn" | "error";
+export type LimitedLevel = "info" | "warn" | "error";
 
 interface Entry {
   level: LimitedLevel;

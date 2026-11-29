@@ -25,7 +25,7 @@ import {
   type RelayLimits,
   resolveLimits,
 } from "./limits.js";
-import { type LimitedLevel, LogLimiter } from "./loglimit.js";
+import { type LimitedLevel, LOG_WINDOW_MS, LogLimiter } from "./loglimit.js";
 import { type Challenge, createChallenge, relayOrigin, verifyRegister } from "./register.js";
 import { isLoopbackHost, isLoopbackOrigin, limitKey, sha256, trustedProxyMatcher } from "./security.js";
 import { SocketGuard } from "./sockets.js";
@@ -178,6 +178,8 @@ interface Hub {
   viewers: Set<ViewerSession>;
 }
 
+/** Keys the session log limiter tracks per window before new ones share an overflow line. */
+const SESSION_LOG_KEYS = 4096;
 /** How often the relay-wide buffered total is checked against maxRelayBufferedBytes (upgrades also check it). */
 const MEMORY_CHECK_MS = 250;
 /** How often a gated daemon socket is checked for draining. */
@@ -255,6 +257,12 @@ class RelayServer implements Relay {
   private readonly guard: SocketGuard;
   /** Log lines any peer can trigger at will are limited per IP key and window; metrics stay exact. */
   private readonly logLimit = new LogLimiter();
+  /**
+   * Session lines a token holder can trigger at will (hub_online, hub_offline, daemon_slow_consumer per hub id;
+   * viewer_cut, relay_memory_shed per IP key): one per key and window. Room for as many keys as a busy relay has
+   * hubs, so normal operation still writes each hub's first line.
+   */
+  private readonly sessionLogLimit = new LogLimiter(LOG_WINDOW_MS, SESSION_LOG_KEYS);
 
   constructor(options: RelayOptions) {
     this.limits = resolveLimits(options.limits);
@@ -581,7 +589,9 @@ class RelayServer implements Relay {
     }
     this.admitted.sweep(now);
     this.failed.sweep(now);
-    for (const line of this.logLimit.sweep(now)) this.logger[line.level](line.event, line.fields);
+    for (const line of [...this.logLimit.sweep(now), ...this.sessionLogLimit.sweep(now)]) {
+      this.logger[line.level](line.event, line.fields);
+    }
     this.offenders.sweep(now);
   }
 
@@ -747,7 +757,7 @@ class RelayServer implements Relay {
     session.ws.send(
       JSON.stringify({ type: "registered", hub: hubId, relay: { name: this.name, version: RELAY_VERSION } }),
     );
-    this.logger.info("hub_online", { hub: hubId, ip: session.ip, replaced: previous !== undefined });
+    this.sessionLog("info", "hub_online", hubId, { hub: hubId, ip: session.ip, replaced: previous !== undefined });
     for (const viewer of hub.viewers) this.openConn(session, viewer);
   }
 
@@ -764,7 +774,7 @@ class RelayServer implements Relay {
     session.done = true;
     if (!hub || hub.daemon !== session) return;
     hub.daemon = undefined;
-    this.logger.info("hub_offline", { hub: hub.id });
+    this.sessionLog("info", "hub_offline", hub.id, { hub: hub.id });
     for (const viewer of hub.viewers) {
       viewer.conn = undefined;
       viewer.ws.send(status("relay.hub_offline"));
@@ -886,7 +896,11 @@ class RelayServer implements Relay {
     }
     if (total > 4 * budget || (daemon.gatedSince !== undefined && now - daemon.drainedAt >= this.slowDaemonMs)) {
       this.count("relay_slow_daemons_total");
-      this.logger.warn("daemon_slow_consumer", { hub: daemon.hub.id, buffered: total, retired: daemon.retired });
+      this.sessionLog("warn", "daemon_slow_consumer", daemon.hub.id, {
+        hub: daemon.hub.id,
+        buffered: total,
+        retired: daemon.retired,
+      });
       this.dropDaemon(daemon, CLOSE.slowConsumer);
       return;
     }
@@ -1095,7 +1109,11 @@ class RelayServer implements Relay {
     const now = this.clock.now();
     this.count("relay_cuts_total", { reason: "slow_consumer" });
     const delay = this.offenders.strike(offenderKey(viewer.ip, viewer.hub.id), now);
-    this.logger.info("viewer_cut", { hub: viewer.hub.id, ip: viewer.ip, retry_after_ms: delay });
+    this.sessionLog("info", "viewer_cut", limitKey(viewer.ip), {
+      hub: viewer.hub.id,
+      ip: viewer.ip,
+      retry_after_ms: delay,
+    });
   }
 
   // ── metrics ────────────────────────────────────────────────────────────────
@@ -1103,6 +1121,13 @@ class RelayServer implements Relay {
   /** A log line a peer can trigger repeatedly: at most one per (event, key) per minute, carrying `suppressed`. */
   private limitedLog(level: LimitedLevel, event: string, key: string, fields: Record<string, unknown>): void {
     const line = this.logLimit.take(level, event, key, this.clock.now(), fields);
+    if (!line) return;
+    this.logger[level](event, line.suppressed > 0 ? { ...fields, suppressed: line.suppressed } : fields);
+  }
+
+  /** A session line a token holder can trigger repeatedly: at most one per (event, key) per minute. */
+  private sessionLog(level: LimitedLevel, event: string, key: string, fields: Record<string, unknown>): void {
+    const line = this.sessionLogLimit.take(level, event, key, this.clock.now(), fields);
     if (!line) return;
     this.logger[level](event, line.suppressed > 0 ? { ...fields, suppressed: line.suppressed } : fields);
   }
@@ -1138,7 +1163,7 @@ class RelayServer implements Relay {
       if (total <= budget || bytes === 0) break;
       total -= bytes;
       this.count("relay_memory_sheds_total", { role: s.kind });
-      this.logger.warn("relay_memory_shed", { role: s.kind, ip: s.ip, bytes, total, budget });
+      this.sessionLog("warn", "relay_memory_shed", limitKey(s.ip), { role: s.kind, ip: s.ip, bytes, total, budget });
       // No backoff strike: the relay as a whole is over budget, which says nothing about this viewer's behavior.
       if (s.kind === "viewer") this.dropViewer(s, CLOSE.slowConsumer, true, false);
       else this.dropDaemon(s, CLOSE.slowConsumer);

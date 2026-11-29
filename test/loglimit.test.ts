@@ -3,7 +3,7 @@ import { CLOSE } from "../src/errors.js";
 import { LogLimiter } from "../src/loglimit.js";
 import type { Logger } from "../src/relay.js";
 import { daemonKey, type TestRelay, testRelay } from "../src/testing/index.js";
-import { raw } from "./helpers.js";
+import { raw, until } from "./helpers.js";
 
 let r: TestRelay | undefined;
 afterEach(async () => {
@@ -57,5 +57,33 @@ describe("peer-triggered log lines", () => {
     expect(warns.filter((m) => m === "admission_error")).toHaveLength(1);
     const counters = (r.relay as unknown as { counters: Map<string, number> }).counters;
     expect(counters.get('relay_upgrades_total{role="viewer",result="admission_error"}')).toBe(N);
+  });
+
+  test("a token holder flapping one hub writes one hub_online and one hub_offline per window; other hubs still log", async () => {
+    const lines: { message: string; fields?: Record<string, unknown> }[] = [];
+    const push = (message: string, fields?: Record<string, unknown>) => lines.push({ message, fields });
+    const logger: Logger = { debug() {}, info: push, warn: push, error: push };
+    let now = 1_000_000;
+    r = await testRelay({ logger, clock: { now: () => now } });
+    const key = daemonKey();
+    const N = 10;
+    for (let i = 0; i < N; i++) {
+      const daemon = await r.daemon({ key });
+      daemon.ws.terminate();
+      await until(() => r!.relay.stats().daemons === 0);
+    }
+    const of = (message: string) => lines.filter((l) => l.message === message);
+    expect(of("hub_online")).toHaveLength(1);
+    expect(of("hub_offline")).toHaveLength(1);
+    // Keyed per hub id: another hub's first line is still written in the same window.
+    const other = await r.daemon();
+    expect(of("hub_online")).toHaveLength(2);
+    expect(of("hub_online")[1]!.fields).toMatchObject({ hub: other.hub });
+    // The window closes: the heartbeat's sweep writes a summary per key, so the log still adds up.
+    now += 60_000;
+    (r.relay as unknown as { heartbeat(): void }).heartbeat();
+    expect(of("hub_online").at(-1)!.fields).toMatchObject({ hub: key.hub, suppressed: N - 1 });
+    expect(of("hub_offline").at(-1)!.fields).toMatchObject({ hub: key.hub, suppressed: N - 1 });
+    other.ws.terminate();
   });
 });

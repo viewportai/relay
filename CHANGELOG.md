@@ -43,7 +43,10 @@ Nothing here is published yet.
 - A startup warning (`cleartext_public_url`) when the public URL is plain `ws://` off loopback.
 - Log lines a peer can trigger at will (`socket_evicted`, `admission_error`, `admission_timeout`,
   `register_failed`, `daemon_refused_no_origin`, `upgrade_failed`, `request_failed`, `server_error`) are limited to
-  one per IP key (or one in all) per minute, carrying a `suppressed` count; metrics still count every event.
+  one per IP key (or one in all) per minute, carrying a `suppressed` count; metrics still count every event. Lines
+  a token holder can trigger at will are limited the same way per key: `hub_online`, `hub_offline` and
+  `daemon_slow_consumer` per hub id, `viewer_cut` and `relay_memory_shed` per IP key, with room for 4,096 keys a
+  minute so each hub's first line is still written on a busy relay.
 - `viewport-relay` CLI: flags with `VIEWPORT_RELAY_*` environment twins, direct TLS, trusted proxies, limit
   overrides, JSON logs on stderr that never include tokens. Refuses to start without a token unless `--open` on
   loopback.

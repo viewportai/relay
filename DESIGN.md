@@ -190,6 +190,10 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     tokenless flood from a shared IP, or a relay restart that forgot every client, never locks a token holder out.
   - Log lines a peer can trigger at will (evicted sockets, failed admissions, failed registrations) are limited to
     one per IP key, or one in all for global events, per minute, with a `suppressed` count; metrics count every one.
+    Session lines a token holder can trigger at will are limited per key the same way, in a separate limiter with
+    room for 4,096 keys: `hub_online`, `hub_offline`, `daemon_slow_consumer` per hub id, `viewer_cut` and
+    `relay_memory_shed` per IP key. The first line per key and window is written at once, so normal operation reads
+    as before; a flapping hub or a cut-looping viewer adds one summary line per minute.
   - Per-IP limits (connections, upgrade rate, backoff) key an IPv4 client by its address and an IPv6 client by its
     /64, since one holder usually gets a whole /64. `ip_hash` is keyed the same way.
   - The client IP is the socket peer unless that peer is listed in `trustedProxies`. Behind a proxy that is not
