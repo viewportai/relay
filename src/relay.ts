@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import type { AddressInfo } from "node:net";
+import { type AddressInfo, isIP } from "node:net";
 import type { Duplex } from "node:stream";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { type Admission, checkToken, isOpenAdmission, type Role, tokenAdmission } from "./admission.js";
@@ -306,6 +306,15 @@ class RelayServer implements Relay {
     const port = (server.address() as AddressInfo).port;
     const hostPart = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
     const url = `${options.tls ? "wss" : "ws"}://${hostPart}:${port}`;
+    if (this.publicOrigin === undefined && isIP(host.replace(/^\[|\]$/g, "")) === 0) {
+      // The origin is the literal listen host: a daemon dialing 127.0.0.1 instead of "localhost" proves for another
+      // origin and is refused (4010).
+      this.logger.warn("origin_from_hostname", {
+        host,
+        origin: relayOrigin(url),
+        hint: "daemons must dial exactly this origin; listen on 127.0.0.1 or set publicUrl",
+      });
+    }
     this.publicOrigin ??= relayOrigin(url);
     this.logger.info("listening", { url, origin: this.publicOrigin });
     return { url, port, origin: this.publicOrigin };

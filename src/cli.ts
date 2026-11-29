@@ -18,6 +18,7 @@ Usage: viewport-relay [options]
   --host <h>             default 127.0.0.1                    VIEWPORT_RELAY_HOST
   --port <n>             default 7072                         VIEWPORT_RELAY_PORT
   --public-url <url>     the URL daemons dial (wss://...)     VIEWPORT_RELAY_PUBLIC_URL
+                         default: ws(s)://<host>:<port> with the host exactly as given; prefer 127.0.0.1 to localhost
   --admin-token <t>      enables GET /metrics                 VIEWPORT_RELAY_ADMIN_TOKEN
   --trusted-proxy <ip>   honour X-Forwarded-For (repeatable)  VIEWPORT_RELAY_TRUSTED_PROXIES
                          from this peer; only X-Forwarded-For is read, not Forwarded or X-Real-IP

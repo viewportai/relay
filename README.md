@@ -109,6 +109,10 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    The relay from step 1 logs the daemon's hub coming online. With separate tokens, pass `viewerToken` to
    `connectRelay` so pair links carry the viewer token only.
 
+Without `--public-url`, the origin daemons must prove for is the listen address with the host exactly as given:
+`--host localhost` makes it `ws://localhost:7072`, and a daemon dialing `ws://127.0.0.1:7072` is then refused
+(4010). Use the default `127.0.0.1`, or set `--public-url`; the relay warns at startup when the host is a name.
+
 To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://relay.example`, no path): its origin
 binds every registration proof ([`listen-modes`](examples/ts/listen-modes/main.ts) shows the same from the
 API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.

@@ -78,6 +78,36 @@ describe("HTTP (wire 6.4)", () => {
     await expect(closed.listen({ port: 0 })).rejects.toThrow(/closed/);
   });
 
+  test("listening on a host name without publicUrl warns that the origin is that literal name", async () => {
+    const warns: { message: string; fields?: Record<string, unknown> }[] = [];
+    const logger = {
+      debug() {},
+      info() {},
+      error() {},
+      warn: (message: string, fields?: Record<string, unknown>) => warns.push({ message, fields }),
+    };
+    const named = createRelay({ admission: openAdmission(), logger });
+    const { port } = await named.listen({ port: 0, host: "localhost" });
+    expect(named.origin).toBe(`ws://localhost:${port}`);
+    expect(warns).toEqual([
+      expect.objectContaining({
+        message: "origin_from_hostname",
+        fields: expect.objectContaining({ host: "localhost" }),
+      }),
+    ]);
+    await named.close();
+    warns.length = 0;
+    for (const options of [{ host: "127.0.0.1" }, { host: "::1" }]) {
+      const relay = createRelay({ admission: openAdmission(), logger });
+      await relay.listen({ port: 0, ...options });
+      await relay.close();
+    }
+    const withUrl = createRelay({ admission: openAdmission(), logger, publicUrl: "ws://localhost:7999" });
+    await withUrl.listen({ port: 0, host: "localhost" });
+    await withUrl.close();
+    expect(warns).toEqual([]);
+  });
+
   test("listen on IPv6 loopback brackets the host; a busy port rejects", async () => {
     const relay = createRelay({ admission: openAdmission() });
     const { url, port } = await relay.listen({ port: 0, host: "::1" });
