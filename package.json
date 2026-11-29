@@ -63,6 +63,7 @@
     "@types/node": "^22.20.7",
     "@types/ws": "8.18.2",
     "@vitest/coverage-v8": "5.1.2",
+    "esbuild": "0.28.2",
     "publint": "0.3.25",
     "tsup": "9.0.0",
     "typescript": "5.9.3",
