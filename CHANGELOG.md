@@ -60,8 +60,9 @@ Nothing here is published yet.
 Security-relevant limits are listed in [SECURITY.md](SECURITY.md#known-limits). Operational ones:
 
 - State is in memory in one process: a restart drops every connection, and daemons and viewers reconnect.
-- The vendored wire contract (`spec/vendor/daemon-wire.md`) only proves the relay's copy matches one daemon commit;
-  re-vendor and point the check at the public daemon once it is published.
+- The vendored wire contract (`spec/vendor/daemon-wire.md`) is pinned to one daemon commit (`a473a5f`, named in its
+  header) and only proves the relay's copy matches that commit. The daemon's wire doc has changed since and will
+  change again before release; it is re-vendored once at the end, and the check then points at the public daemon.
 - The `Dockerfile` builds in CI (build-only); the container's runtime and health check are not verified.
 - The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
   across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.
