@@ -6,7 +6,8 @@ wire contract, so behavior on the wire is deliberate and pinned by tests.
 
 ## Setup
 
-Requirements: Node 22.18 or later (the pinned tsup needs it). pnpm runs through the corepack that ships with Node.
+Requirements: Node 22.18 or later (the pinned tsup needs it); on Node 25+, which ships without corepack, run
+`npm i -g corepack` first. pnpm runs through corepack, or a `pnpm` on your PATH when there is no corepack.
 The built package itself runs on Node 22 or newer; CI runs the examples against `dist/` on Node 22.0.0.
 
 ```sh

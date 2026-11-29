@@ -1,5 +1,10 @@
 # One task interface. `make check` runs everything in order.
-PNPM := corepack pnpm
+# pnpm through corepack when it exists (Node 24 and earlier bundle it; on Node 25+ run `npm i -g corepack`), else a
+# pnpm on PATH, else a clear error from whichever target needs it.
+PNPM ?= $(shell if command -v corepack >/dev/null 2>&1; then echo "corepack pnpm"; elif command -v pnpm >/dev/null 2>&1; then echo pnpm; fi)
+ifeq ($(strip $(PNPM)),)
+PNPM = $(error install pnpm: npm i -g pnpm@10.34.9, or corepack (npm i -g corepack, needed on Node 25+))
+endif
 .PHONY: setup fix lint types test build examples examples-js docs contract contract-vendored check
 
 setup:

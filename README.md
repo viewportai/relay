@@ -42,8 +42,9 @@ stats    {"hubs":1,"daemons":1,"pendingDaemons":0,"viewers":1,"connections":2}
 
 Packages are not on npm yet; install from source:
 
-Node 22.18 or later to build from source: the pinned tsup needs it, and the Makefile runs pnpm through the corepack
-that ships with Node. The built relay runs on Node 22 or newer.
+Node 22.18 or later to build from source (the pinned tsup needs it); on Node 25+, which ships without corepack, run
+`npm i -g corepack` first. The Makefile runs pnpm through corepack, or a `pnpm` on your PATH when there is no
+corepack. The built relay runs on Node 22 or newer.
 
 ```bash
 git clone https://github.com/viewportai/relay.git && cd relay
@@ -101,7 +102,7 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    ```bash
    cd .. && git clone https://github.com/viewportai/daemon.git daemon && cd daemon
    ls examples/ts/pair-relay          # missing: this checkout predates the 0.32 rebuild
-   corepack pnpm install && corepack pnpm exec tsup
+   corepack pnpm install && corepack pnpm exec tsup   # on Node 25+: npm i -g corepack first
    VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 VIEWPORT_RELAY_TOKEN="$TOKEN" \
      corepack pnpm exec tsx examples/ts/pair-relay/main.ts
    ```
