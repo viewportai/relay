@@ -20,7 +20,7 @@ types:
 	$(PNPM) exec tsc --noEmit
 
 test:
-	$(PNPM) exec vitest run --coverage
+	$(PNPM) exec vitest run --coverage --reporter=verbose
 
 # publint and attw on the packed tarball (pnpm pack, never npm).
 build:
