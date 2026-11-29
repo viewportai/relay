@@ -31,13 +31,14 @@ jobs:
       - run: make setup
       - run: make check
 
-  # The wire contract copy must equal the daemon's (the source) at the commit pinned in the Makefile.
+  # The wire contract copy must equal the daemon's (the source), vendored with its commit in spec/vendor/. Offline,
+  # no secrets. Going public: fetch from public viewportai/daemon at a pinned sha instead (see the Makefile).
   contract:
-    name: wire contract matches the daemon's
+    name: wire contract matches the vendored daemon copy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: make contract-remote
+      - run: make contract-vendored
 
   # Build on current Node 22, then run the built package (every example, against dist/) on the runtime minimum
   # from package.json engines. Corepack before Node 22.14 has outdated registry keys, hence the upgrade first.

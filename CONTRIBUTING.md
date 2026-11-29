@@ -34,9 +34,10 @@ example; `make docs` checks it, so the README never shows code that does not run
 
 `docs/reference/wire-protocol.mdx` is a copy of the daemon's, which is the source. Change it in the daemon repo
 first, then copy it here byte for byte. `make contract` is local only: with both repos side by side (`../daemon`)
-it diffs them, and without `../daemon` it skips. CI runs `make contract-remote` instead, which fetches the daemon's
-copy at `DAEMON_WIRE_REF` (pinned in the Makefile) and fails on any difference, so bump that ref, to a daemon commit
-that is pushed, with every contract change.
+it diffs them, and without `../daemon` it skips. `spec/vendor/daemon-wire.md` holds the daemon's doc at a named commit (a header,
+then the file byte for byte), and `make contract-vendored`, part of `make check` and its own CI job, compares this
+copy with it offline. With every contract change, refresh it from a daemon checkout whose wire doc is committed:
+`scripts/refresh-daemon-wire.sh ../daemon`, then copy the doc here.
 
 ## Rules
 

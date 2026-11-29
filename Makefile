@@ -1,6 +1,6 @@
 # One task interface. `make check` runs everything in order.
 PNPM := corepack pnpm
-.PHONY: setup fix lint types test build examples examples-js docs contract contract-remote check
+.PHONY: setup fix lint types test build examples examples-js docs contract contract-vendored check
 
 setup:
 	$(PNPM) install
@@ -31,16 +31,15 @@ contract:
 	  diff -q ../daemon/docs/reference/wire-protocol.mdx docs/reference/wire-protocol.mdx && echo "contract: in sync with ../daemon"; \
 	else echo "contract: ../daemon not present; skipped"; fi
 
-# The daemon's copy at a pinned commit, fetched (the repo is public; no secrets). CI runs this; bump the ref with
-# every contract change. DAEMON_WIRE_URL may point elsewhere, e.g. file:// for a local check.
-DAEMON_WIRE_REF := 089077a7bfd31d0dc936d4b4dde6ab183f0a94d2
-DAEMON_WIRE_URL ?= https://raw.githubusercontent.com/viewportai/daemon/$(DAEMON_WIRE_REF)/docs/reference/wire-protocol.mdx
-contract-remote:
-	@tmp=$$(mktemp); trap 'rm -f "$$tmp"' EXIT; \
-	curl -fsSL "$(DAEMON_WIRE_URL)" -o "$$tmp" && \
-	diff -q "$$tmp" docs/reference/wire-protocol.mdx >/dev/null && \
-	echo "contract: in sync with viewportai/daemon@$(DAEMON_WIRE_REF)" || \
-	{ echo "contract: docs/reference/wire-protocol.mdx differs from (or could not fetch) $(DAEMON_WIRE_URL)"; exit 1; }
+# The same check offline, for CI: the copy must equal the body of spec/vendor/daemon-wire.md (the daemon's doc at
+# the commit its header names; refresh it with scripts/refresh-daemon-wire.sh <daemon-checkout>).
+# Going public: once viewportai/daemon is public at its rewritten v0.1 history, point this at the public repo
+# instead: fetch https://raw.githubusercontent.com/viewportai/daemon/<sha>/docs/reference/wire-protocol.mdx at a
+# pinned public sha (no token needed) and diff it the same way, or re-vendor from that public commit.
+contract-vendored:
+	@sed '1,/^-->$$/d' spec/vendor/daemon-wire.md | cmp -s - docs/reference/wire-protocol.mdx && \
+	echo "contract: in sync with spec/vendor/daemon-wire.md ($$(sed -n 's/^commit: //p' spec/vendor/daemon-wire.md))" || \
+	{ echo "contract: docs/reference/wire-protocol.mdx differs from the vendored daemon copy in spec/vendor/daemon-wire.md (refresh it with scripts/refresh-daemon-wire.sh, then copy its body here)"; exit 1; }
 
 # The examples as plain JavaScript in .examples-js/, for running against dist/ on Node without type stripping.
 examples-js:
@@ -56,4 +55,4 @@ examples:
 docs:
 	node scripts/check-docs.mjs
 
-check: lint types test build contract examples docs
+check: lint types test build contract contract-vendored examples docs

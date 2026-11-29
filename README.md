@@ -167,8 +167,8 @@ Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 The relay is the only network service in the collection, and it is optional: a viewer can also reach a daemon
 directly. It implements section 6 of the wire contract
 ([`docs/reference/wire-protocol.mdx`](docs/reference/wire-protocol.mdx)), kept byte-identical to the daemon's
-copy, which is the source. `make check` diffs them only locally, when both repos sit side by side (`../daemon`); CI
-runs `make contract-remote`, which fetches the daemon's copy at the commit pinned in the Makefile and compares.
+copy, which is the source. `make check` compares it with `spec/vendor/daemon-wire.md`, the daemon's copy vendored
+with the commit it came from (offline, also in CI), and diffs it with `../daemon` when both repos sit side by side.
 
 | Package | What it is | With the relay |
 |---|---|---|
