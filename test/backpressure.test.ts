@@ -501,10 +501,11 @@ describe("gated hubs over time", () => {
     }
   }, 60_000);
 
-  // On TLS, the socket's write queue only drops when Node's whole batched write completes, so measured there a wss
-  // daemon draining steadily would look stuck and be shed. A real TLS relay, a daemon reading about
-  // 320 KB/s for over three slow-daemon periods: it must stay connected and get every frame. (Loopback TCP opens the
-  // window in lumps of about 280 KB, every 1.8 s at this rate, so the period is 2.5 s rather than the 10 s default.)
+  // On TLS, the socket's write queue only drops when Node's whole batched write completes, and on Linux a full socket
+  // turns writable again only once a third of its send buffer (megabytes on loopback) is free: measured there, a wss
+  // daemon draining steadily would look stuck and be shed. A real TLS relay, a daemon reading about 320 KB/s for over
+  // three slow-daemon periods: it must stay connected and get every frame. The relay's acked window makes progress
+  // show every 64 KiB read, so a 2.5 s period (shorter than the 10 s default) holds on macOS and Linux alike.
   test("a wss daemon draining slowly stays connected past slowDaemonMs; every frame arrives", async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), "vpr-tls-"));
     const keyFile = path.join(dir, "key.pem");
@@ -693,13 +694,16 @@ describe("gated hubs over time", () => {
     expect(r.relay.stats().daemons).toBe(1);
   }, 30_000);
 
-  // A viewer the relay itself paused cannot answer pings; it must not be killed for that.
+  // A viewer the relay itself paused cannot answer pings; it must not be killed for that. The heartbeat rounds are
+  // driven here, not by its timer: on a starved machine a 100 ms timer fires while the test is still filling the
+  // socket (before any gate), and even a healthy peer misses a pong that tight.
   test("paused viewers and a gated daemon outlive missed pings while the gate holds", async () => {
     r = await testRelay({
-      limits: { maxBufferedBytes: 64 * 1024, pingIntervalMs: 100 },
+      limits: { maxBufferedBytes: 64 * 1024, pingIntervalMs: 3_600_000 },
       adminToken: ADMIN_TOKEN,
       slowDaemonMs: 30_000,
     });
+    const heartbeat = () => (r.relay as unknown as { heartbeat(): void }).heartbeat();
     const daemon = await r.daemon();
     const viewers = [];
     for (let i = 0; i < 2; i++) {
@@ -718,8 +722,14 @@ describe("gated hubs over time", () => {
       sent++;
       await sleep(2);
     }
-    await sleep(1_000); // ten ping intervals with the gate held
+    expect((await metrics()).get("relay_gated_total")).toBe(1);
+    // Ten heartbeat rounds with the gate held, each with time for a pong (none can come) or a close to land.
+    for (let round = 0; round < 10; round++) {
+      heartbeat();
+      await sleep(50);
+    }
     expect(closed).toEqual([]);
+    expect(r.relay.stats()).toMatchObject({ daemons: 1, viewers: 2 });
     socket(daemon.ws).resume();
     let frames = 0;
     while (frames < sent * viewers.length) {

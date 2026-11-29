@@ -137,9 +137,9 @@ API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see 
   buffer is accounted per viewer: the viewer holding the largest share over its fair share is cut (4013), never
   the daemon for a viewer's traffic. Past twice the budget, viewer traffic is held back; past four times (only
   possible when one message exceeds twice the budget), or without draining at least `min(64 KiB, budget / 4)` in
-  10 s, the daemon socket is closed. Drain progress is measured through a 64 KiB write window, so it shows on TCP
-  and TLS alike. A viewer cut for not reading backs off
-  per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
+  10 s, the daemon socket is closed. Drain progress is measured through a 64 KiB write window with at most 1 MiB
+  unread (each window acked by a ping the daemon answers), so it shows on TCP and TLS alike, whatever the kernel
+  buffers. A viewer cut for not reading backs off per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
 - **Known limits.** State is in memory in one process: a restart drops every connection and clients reconnect.
   The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
   across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.

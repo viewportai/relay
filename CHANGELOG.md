@@ -25,7 +25,8 @@ Nothing here is published yet.
 - Backpressure on the shared daemon socket: per-viewer accounting that cuts the viewer over its fair share (4013),
   bytes of cut viewers retired from the budget, a hard cap that holds viewer traffic past twice the budget and
   closes a daemon past four times or when it stops draining, drain progress measured through a 64 KiB write window
-  on TCP and TLS, and backoff per (IP, hub) for cut viewers with the first cut forgiven.
+  with at most 1 MiB unacked (a ping per window, which the daemon must pong) on TCP and TLS, and backoff per
+  (IP, hub) for cut viewers with the first cut forgiven.
 - HTTP: `/health`, `/metrics` in Prometheus text format behind an admin token, 426 on the WebSocket paths, 404
   elsewhere. `handleUpgrade` and `handleRequest` mount the relay on your own server.
 - `viewport-relay` CLI: flags with `VIEWPORT_RELAY_*` environment twins, direct TLS, trusted proxies, limit

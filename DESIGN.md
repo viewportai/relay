@@ -158,9 +158,12 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     viewer traffic is held back and viewer sockets stop being read; under the budget, forwarding resumes. Past four
     times the budget (reachable only when one message exceeds twice the budget, since traffic is held back from
     there), or held back without draining `min(64 KiB, budget / 4)` within `slowDaemonMs` (10 s), the
-    daemon is closed with 4013. Frames go through a relay queue with a 64 KiB write window, so drain progress shows
-    on TLS as well as TCP. A daemon that keeps draining, however slowly, is never shed. A dead daemon is found by
-    ping.
+    daemon is closed with 4013. Frames go through a relay queue with a 64 KiB write window, and at most 1 MiB written
+    and not yet proven read: a ping with a random nonce follows each window, and its pong acks everything before it
+    (a daemon must pong, wire 6.3). Drain progress then shows on TLS as well as TCP, and in steps of a window rather
+    than of the kernel's buffers (Linux wakes a full socket only once a third of its send buffer is free, a megabyte
+    or more). 1 MiB carries one viewer at about 5 MB/s over a 200 ms round trip. A daemon that keeps draining,
+    however slowly, is never shed. A dead daemon is found by ping.
   - A viewer cut for flooding or not reading backs off per (IP, hub), never per token (one token may serve every
     viewer) or per IP alone (offices, CGNAT): the first cut is forgiven, then 2 s doubling to 5 min, forgotten
     10 min after the block ends. The table holds 10,000 keys, least recently cut evicted first; an attacker cut

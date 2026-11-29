@@ -199,6 +199,7 @@ interface SessionInfo {
   last_seq: number;
   agent_session_id?: string;  // the agent's own id (Claude session id, Codex thread id), for resume
   tenant?: string;            // from session.start
+  terminal?: boolean;         // true: runs in a PTY; false: pipes (asked for, or a fallback); absent: no terminal (agent runners) or an older record
   pending_approvals: PendingApproval[];   // at most 8, see "Size" below
   pending_approvals_count?: number;      // present when more than 8 are open
   attributes_truncated?: true;
@@ -534,6 +535,12 @@ is dead; the viewer starts a fresh handshake after the next `relay.hub_online`.
   10 s, is closed with `relay.slow_consumer`: a daemon that stops reading loses its hub rather than grow the relay.
   A slow daemon that keeps draining is never closed for that, and the sockets the relay paused are not closed for
   missing pings while it holds them.
+- The relay measures what a daemon has read with WebSocket pings in the daemon socket's data stream: after each
+  64 KiB it writes, it sends a ping carrying a payload, and keeps at most 1 MiB written that no pong has
+  acknowledged. A daemon MUST answer each ping with a pong echoing its payload, as soon as it reads it (RFC 6455
+  5.5.2; WebSocket libraries do this by default). Pongs acknowledge cumulatively and in order, so answering only the
+  latest of several pings is fine. A daemon that sends no pongs stalls at the 1 MiB window, is held back, and is
+  closed with `relay.slow_consumer` within the drain deadline above.
 - A viewer closed with `relay.slow_consumer` waits before attaching to that hub from that IP again: after the first
   cut, which is forgiven, its upgrades are refused with `relay.rate_limited` and a `retry_after_ms` that doubles with
   each further cut (2 s up to 5 min). Backoff is never keyed by the relay token, which viewers may share, and never by
@@ -610,3 +617,9 @@ HTTP: `GET /health` returns `{ "ok": true }`. `GET /metrics` (Prometheus) requir
 `viewport.daemon/v1` changes only additively: new optional fields, new event types, new request types. A daemon
 answers an unknown request type with `daemon.invalid_request` and keeps the connection. A breaking change is
 `v2`, negotiated in `hello` (`protocols`) and the preamble `v`.
+
+Additive changes since the first `v1` draft:
+
+- `SessionInfo.terminal` (3.6): whether the session runs in a PTY (`true`) or over pipes (`false`), as the runner
+  actually started it. Optional: agent runners and records written before it leave it out, and a viewer that does
+  not know it ignores it.

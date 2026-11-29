@@ -140,11 +140,16 @@ interface DaemonSession extends Session {
   /** While gated: when the paused viewers were last probed with a ping. */
   probedAt: number;
   /**
-   * Frames waiting to be written, in order. At most `SEND_WINDOW` bytes sit in the socket at once, so each write
-   * request stays small and its completion (drain progress) is visible at any rate, on TCP and TLS alike.
+   * Frames waiting to be written, in order. At most `SEND_WINDOW` bytes sit in the socket at once, and at most
+   * `MAX_UNACKED` bytes are written and not yet read by the daemon, so drain progress is visible at any rate.
    */
   outbox: { frame: Buffer; done: (() => void) | undefined }[];
   outboxBytes: number;
+  /** Outbox bytes handed to the socket, and of those, bytes the daemon has proven read (an ack pong). */
+  written: number;
+  acked: number;
+  /** Ack pings in flight, oldest first: the random nonce each carries and `written` when it was sent. */
+  acks: { nonce: Buffer; at: number }[];
 }
 
 interface Hub {
@@ -163,6 +168,22 @@ const DEFAULT_SLOW_DAEMON_MS = 10_000;
 const PROBE_MS = 1_000;
 /** Bytes handed to a daemon socket at once; the rest waits in the relay's own queue (bounded by the hard cap). */
 const SEND_WINDOW = 64 * 1024;
+/**
+ * Bytes written to a daemon socket and not yet proven read. Kernel buffers would otherwise swallow megabytes, and
+ * Linux reports a full socket writable again only once a third of its send buffer is free: drain progress would
+ * show in lumps of a megabyte or more, and a daemon reading steadily could look stuck past `slowDaemonMs`. A ping
+ * follows each window; its pong (sent when the daemon reads it) proves everything before it was read. 1 MiB lets
+ * one viewer upload about 5 MB/s over a 200 ms round trip before its queue nears the budget and `shed` cuts it.
+ */
+const MAX_UNACKED = 16 * SEND_WINDOW;
+/** First byte of an ack ping's payload (then an 8-byte random nonce); heartbeat pings carry none. */
+const ACK_TAG = 0x61;
+const ACK_NONCE_BYTES = 8;
+/**
+ * Ack pings in flight at most. One goes out per window written, so at most `MAX_UNACKED / SEND_WINDOW` plus the
+ * tail are ever outstanding; the cap only guards that invariant.
+ */
+const MAX_ACKS = 2 * (MAX_UNACKED / SEND_WINDOW);
 
 const silent: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const status = (code: string) => JSON.stringify({ type: "status", code });
@@ -454,8 +475,12 @@ class RelayServer implements Relay {
       probedAt: 0,
       outbox: [],
       outboxBytes: 0,
+      written: 0,
+      acked: 0,
+      acks: [],
     };
     this.track(session);
+    session.ws.on("pong", (data) => this.onAck(session, data));
     session.timer = setTimeout(() => this.failRegister(session, "timeout"), this.limits.registerTimeoutMs);
     session.timer.unref();
     ws.on("message", (data, isBinary) => this.onDaemonMessage(session, toBuffer(data), isBinary));
@@ -778,14 +803,58 @@ class RelayServer implements Relay {
   }
 
   private pump(daemon: DaemonSession): void {
-    while (daemon.outbox.length > 0 && !daemon.done && daemon.ws.bufferedAmount < SEND_WINDOW) {
+    while (
+      daemon.outbox.length > 0 &&
+      !daemon.done &&
+      daemon.ws.bufferedAmount < SEND_WINDOW &&
+      daemon.written - daemon.acked < MAX_UNACKED
+    ) {
       const { frame, done } = daemon.outbox.shift()!;
       daemon.outboxBytes -= frame.byteLength;
+      daemon.written += frame.byteLength;
       daemon.ws.send(frame, { binary: true }, () => {
         done?.();
         this.pump(daemon);
       });
+      const last = daemon.acks.at(-1)?.at ?? daemon.acked;
+      if (daemon.written - last >= SEND_WINDOW) this.askAck(daemon);
     }
+    // Blocked on acks (not on the socket): make sure the tail written so far is covered by one.
+    if (
+      daemon.outbox.length > 0 &&
+      !daemon.done &&
+      daemon.written - daemon.acked >= MAX_UNACKED &&
+      daemon.written > (daemon.acks.at(-1)?.at ?? daemon.acked)
+    ) {
+      this.askAck(daemon);
+    }
+  }
+
+  private askAck(daemon: DaemonSession): void {
+    if (daemon.acks.length >= MAX_ACKS) return;
+    const nonce = randomBytes(ACK_NONCE_BYTES);
+    daemon.acks.push({ nonce, at: daemon.written });
+    try {
+      daemon.ws.ping(Buffer.concat([Buffer.of(ACK_TAG), nonce]));
+    } catch {
+      daemon.ws.terminate();
+    }
+  }
+
+  /**
+   * A pong to an ack ping: the daemon has read everything written before it, and before every earlier ping
+   * (pongs come back in order, so answering only the latest is enough). The nonce is random, so a daemon cannot
+   * ack bytes it has not been sent a ping for.
+   */
+  private onAck(daemon: DaemonSession, data: Buffer): void {
+    if (data.byteLength !== 1 + ACK_NONCE_BYTES || data[0] !== ACK_TAG) return;
+    const nonce = data.subarray(1);
+    const i = daemon.acks.findIndex((a) => a.nonce.equals(nonce));
+    if (i < 0) return;
+    daemon.acked = Math.max(daemon.acked, daemon.acks[i]!.at);
+    daemon.acks.splice(0, i + 1);
+    this.pump(daemon);
+    if (daemon.gatedSince !== undefined) this.checkPressure(daemon);
   }
 
   /** The socket is gone: queued frames will never be written, but their accounting is settled. */
