@@ -1,7 +1,7 @@
 import { createHmac, randomBytes } from "node:crypto";
 import { createServer as createHttpServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { createServer as createHttpsServer } from "node:https";
-import { type AddressInfo, isIP } from "node:net";
+import { type AddressInfo, isIP, type Socket } from "node:net";
 import type { Duplex } from "node:stream";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
 import { type Admission, checkToken, isOpenAdmission, type Role, tokenAdmission } from "./admission.js";
@@ -20,12 +20,14 @@ import { createHttpHandler } from "./http.js";
 import {
   type BackoffOptions,
   FixedWindowRateLimiter,
+  MAX_TIMER_MS,
   OffenderTable,
   type RelayLimits,
   resolveLimits,
 } from "./limits.js";
 import { type Challenge, createChallenge, relayOrigin, verifyRegister } from "./register.js";
 import { isLoopbackHost, limitKey, sha256, trustedProxyMatcher } from "./security.js";
+import { SocketGuard } from "./sockets.js";
 import { handleUpgrade, SUBPROTOCOL } from "./upgrade.js";
 import { RELAY_VERSION } from "./version.js";
 
@@ -88,7 +90,11 @@ export interface RelayStats {
 export interface Relay {
   /** Listen on `host:port` (default `127.0.0.1:7072`). `url` is the local address; `origin` binds registrations. */
   listen(options?: ListenOptions): Promise<{ url: string; port: number; origin: string }>;
-  /** Attach to your own HTTP server's `upgrade` event. Needs `publicUrl` for daemons. */
+  /**
+   * Attach to your own HTTP server's `upgrade` event. Needs `publicUrl` for daemons. The relay's session caps only
+   * see sockets that reach the upgrade: on your own server, cap sockets per IP and in total from `connection`, and
+   * set `headersTimeout`, `requestTimeout`, `maxConnections` and a TLS `handshakeTimeout` yourself (SECURITY.md).
+   */
   handleUpgrade(req: IncomingMessage, socket: Duplex, head: Buffer): void;
   /** `/health`, `/metrics`, 404: attach to your own server's `request` event. */
   handleRequest(req: IncomingMessage, res: ServerResponse): void;
@@ -237,6 +243,8 @@ class RelayServer implements Relay {
   private readonly upgrading = new Set<Duplex>();
   /** Aborted on close; passed to admission so a slow lookup can stop early. */
   private readonly closing = new AbortController();
+  /** Sockets not yet a session, on the server `listen` creates. */
+  private readonly guard: SocketGuard;
 
   constructor(options: RelayOptions) {
     this.limits = resolveLimits(options.limits);
@@ -255,6 +263,15 @@ class RelayServer implements Relay {
     if (options.publicUrl !== undefined) this.publicOrigin = relayOrigin(options.publicUrl);
     this.limiter = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
     this.offenders = new OffenderTable({ graceStrikes: 1, ...options.backoff });
+    this.guard = new SocketGuard({
+      maxPending: this.limits.maxPendingSockets,
+      maxPendingPerIp: this.limits.maxPendingSocketsPerIp,
+      exempt: this.isTrustedProxy,
+      refused: (reason, ip) => {
+        this.count("relay_sockets_refused_total", { reason });
+        this.logger.warn("socket_refused", { reason, ip });
+      },
+    });
     this.slowDaemonMs = options.slowDaemonMs ?? DEFAULT_SLOW_DAEMON_MS;
     if (!Number.isSafeInteger(this.slowDaemonMs) || this.slowDaemonMs < 1) {
       throw new RelayError("relay.invalid_config", "slowDaemonMs must be a positive integer.");
@@ -296,9 +313,30 @@ class RelayServer implements Relay {
     if (!this.publicOrigin && !loopback) {
       throw new RelayError("relay.invalid_config", "Set publicUrl (the URL daemons dial) to listen off loopback.");
     }
+    // Sockets that never finish a request are closed after headersTimeoutMs (TLS: handshake too), and counted per IP
+    // and in total until they become a session: the session caps never see them.
+    const headersTimeout = this.limits.headersTimeoutMs;
+    const timeouts = {
+      headersTimeout,
+      requestTimeout: Math.min(2 * headersTimeout, MAX_TIMER_MS),
+      keepAliveTimeout: Math.min(5_000, headersTimeout),
+      // Node checks the two timeouts above only this often (default 30 s).
+      connectionsCheckingInterval: Math.max(10, Math.min(1_000, Math.floor(headersTimeout / 4))),
+    };
     const server = options.tls
-      ? createHttpsServer({ cert: options.tls.cert, key: options.tls.key })
-      : createHttpServer();
+      ? createHttpsServer({
+          ...timeouts,
+          cert: options.tls.cert,
+          key: options.tls.key,
+          handshakeTimeout: headersTimeout,
+        })
+      : createHttpServer(timeouts);
+    server.maxConnections = this.limits.maxConnections + this.limits.maxPendingSockets;
+    // The TCP socket, before any TLS: a stalled handshake counts too. A TLS socket shares its address and port.
+    server.on("connection", (socket: Socket) => {
+      if (this.closed) socket.destroy();
+      else this.guard.admit(socket);
+    });
     server.on("request", (req, res) => this.handleRequest(req, res));
     server.on("upgrade", (req, socket, head) => this.handleUpgrade(req, socket, head));
     await new Promise<void>((resolve, reject) => {
@@ -377,6 +415,7 @@ class RelayServer implements Relay {
         refused: () => this.upgrading.delete(socket),
         accept: (role, ws, context) => {
           this.upgrading.delete(socket);
+          this.guard.settle(socket as Socket);
           if (role === "daemon") this.acceptDaemon(ws, context.ip);
           else this.acceptViewer(ws, context.ip, context.hub!);
         },

@@ -12,7 +12,10 @@ import { connectDaemon } from "@viewportai/relay/testing";
 const token = "example-token-0123456789abcdef";
 const adminToken = "admin-token-0123456789abcdef";
 
-const server = createServer();
+// On your own server the relay's caps only see sockets that reach the upgrade. Bound the rest yourself: header and
+// request timeouts, a socket cap, and (not shown) a per-IP count on "connection". See SECURITY.md, Known limits.
+const server = createServer({ headersTimeout: 10_000, requestTimeout: 20_000 });
+server.maxConnections = 2_500;
 await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
 const port = (server.address() as AddressInfo).port;
 const base = `http://127.0.0.1:${port}`;

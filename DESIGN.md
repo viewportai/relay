@@ -83,6 +83,7 @@ interface Relay {
 interface RelayStats { hubs; daemons; pendingDaemons; viewers; connections: number }
 interface RelayLimits {
   maxMessageBytes; maxBufferedBytes; maxRelayBufferedBytes; maxViewersPerHub; maxConnections; maxConnectionsPerIp;
+  maxPendingSockets; maxPendingSocketsPerIp; headersTimeoutMs;   // sockets before upgrade; `listen` only
   upgradesPerMinutePerIp; pingIntervalMs; registerTimeoutMs: number;
 }
 type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; hub?: string; ip: string;
@@ -119,6 +120,7 @@ src/http.ts          /health, /metrics (admin token), 404
 src/upgrade.ts       upgrade pipeline: rate limit, caps, path, auth, admit
 src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter per IP,
                      OffenderTable: backoff per (IP, hub) for cut viewers
+src/sockets.ts       SocketGuard: sockets before upgrade, capped per IP key and in total on `listen`'s server
 src/security.ts      client IP behind trusted proxies (X-Forwarded-For read from the right), per-IP limit key
                      (IPv6 by /64), constant-time compare
 src/frames.ts        daemon socket binary framing
@@ -148,6 +150,12 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - Connection caps (total, per IP, per hub) refuse with `relay.rate_limited` / 4008, `retry_after_ms: 5000`.
     Upgrades still waiting on admission count toward the total cap. Admission has `registerTimeoutMs` (10 s) to
     answer; past it the socket is closed with 1011 and the signal admission got is aborted.
+  - Sockets that have not reached a session (a request still arriving, a TLS handshake, an upgrade in admission)
+    are capped on the server `listen` creates: 16 per IP key and 512 in all (`maxPendingSocketsPerIp`,
+    `maxPendingSockets`), destroyed at once past either; trusted proxies count only toward the total. Headers (and
+    a TLS handshake) must arrive within `headersTimeoutMs` (10 s), a request within twice that, and the server holds
+    at most `maxConnections + maxPendingSockets` sockets. Session caps never see these sockets, so an embedder
+    calling `handleUpgrade` on its own server must apply equivalent limits itself.
   - Per-IP limits (connections, upgrade rate, backoff) key an IPv4 client by its address and an IPv6 client by its
     /64, since one holder usually gets a whole /64. `ip_hash` is keyed the same way.
   - The client IP is the socket peer unless that peer is listed in `trustedProxies`. Behind a proxy that is not

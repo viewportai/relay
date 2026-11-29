@@ -22,6 +22,19 @@ export interface RelayLimits {
   /** Live sockets, daemons and viewers together. */
   maxConnections: number;
   maxConnectionsPerIp: number;
+  /**
+   * Sockets connected but not yet a session (a request still arriving, a TLS handshake, an upgrade in admission),
+   * across the server. Past it new sockets are destroyed at once. The server holds at most `maxConnections` plus
+   * this many sockets. Only enforced when the relay owns the server (`listen`).
+   */
+  maxPendingSockets: number;
+  /** The same, per IP (an IPv6 /64). Trusted proxies are exempt here and count only toward `maxPendingSockets`. */
+  maxPendingSocketsPerIp: number;
+  /**
+   * How long a socket may take to send its request headers (and a TLS socket its handshake) before it is closed.
+   * Requests get twice this in all. Only enforced when the relay owns the server (`listen`).
+   */
+  headersTimeoutMs: number;
   upgradesPerMinutePerIp: number;
   /**
    * At most 30,000: a daemon treats 75 s without hearing from the relay as a dead link, so pings must come at least
@@ -39,13 +52,16 @@ export const DEFAULT_LIMITS: Readonly<RelayLimits> = Object.freeze({
   maxViewersPerHub: 64,
   maxConnections: 2000,
   maxConnectionsPerIp: 50,
+  maxPendingSockets: 512,
+  maxPendingSocketsPerIp: 16,
+  headersTimeoutMs: 10_000,
   upgradesPerMinutePerIp: 120,
   pingIntervalMs: 30_000,
   registerTimeoutMs: 10_000,
 });
 
 /** Limits that become a timer delay. Node clamps a delay above 2^31 - 1 ms to 1 ms, so larger values are refused. */
-const TIMER_LIMITS: ReadonlySet<string> = new Set(["pingIntervalMs", "registerTimeoutMs"]);
+const TIMER_LIMITS: ReadonlySet<string> = new Set(["pingIntervalMs", "registerTimeoutMs", "headersTimeoutMs"]);
 export const MAX_TIMER_MS = 2_147_483_647;
 /** The daemon declares the link dead after 75 s of silence; two pings must fit inside it. */
 export const MAX_PING_INTERVAL_MS = 30_000;
