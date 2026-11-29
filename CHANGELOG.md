@@ -31,6 +31,10 @@ Nothing here is published yet.
   (IP, hub) for cut viewers with the first cut forgiven.
 - HTTP: `/health`, `/metrics` in Prometheus text format behind an admin token, 426 on the WebSocket paths, 404
   elsewhere. `handleUpgrade` and `handleRequest` mount the relay on your own server.
+- Sockets before the upgrade (requests still arriving, TLS handshakes, upgrades in admission) are capped on the
+  server `listen()` creates: 16 per IP and 512 in all (`maxPendingSocketsPerIp`, `maxPendingSockets`), with headers
+  and the TLS handshake due within `headersTimeoutMs` (10 s) and `server.maxConnections` set.
+- A startup warning (`cleartext_public_url`) when the public URL is plain `ws://` off loopback.
 - `viewport-relay` CLI: flags with `VIEWPORT_RELAY_*` environment twins, direct TLS, trusted proxies, limit
   overrides, JSON logs on stderr that never include tokens. Refuses to start without a token unless `--open` on
   loopback.
@@ -38,6 +42,22 @@ Nothing here is published yet.
 - Five keyless examples (`route-bytes`, `separate-tokens`, `embed-server`, `test-helpers`, `listen-modes`) run in
   `make check`.
 - A fixed registration proof vector (RFC 7748 keys), pinned in tests and in DESIGN.md.
+
+### Known limits
+
+Security-relevant limits are listed in [SECURITY.md](SECURITY.md#known-limits). Operational ones:
+
+- State is in memory in one process: a restart drops every connection, and daemons and viewers reconnect.
+- The vendored wire contract (`spec/vendor/daemon-wire.md`) only proves the relay's copy matches one daemon commit;
+  re-vendor and point the check at the public daemon once it is published.
+- The `Dockerfile` builds in CI (build-only); the container's runtime and health check are not verified.
+- The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
+  across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.
+- When a daemon stalls, a viewer whose unread bytes pass its fair share is cut (4013), not paused: viewers must keep
+  their traffic small.
+- Bytes the kernel has accepted are invisible to the relay. A viewer whose whole backlog fits in its socket buffers
+  (several MiB on Linux loopback) shows no drain progress, so it must answer the heartbeat ping within one
+  `pingIntervalMs` (30 s) or be terminated.
 
 ### Removed
 

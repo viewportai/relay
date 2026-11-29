@@ -63,19 +63,22 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    Leave it running; Ctrl-C stops it.
 
    ```bash
-   export TOKEN=$(openssl rand -hex 32)
-   node dist/bin.js --token "$TOKEN"
+   export VIEWPORT_RELAY_TOKEN=$(openssl rand -hex 32)
+   node dist/bin.js
    ```
+
+   The relay reads the token from `VIEWPORT_RELAY_TOKEN`. `--token` works too, but anyone on the machine can read
+   command-line flags with `ps`.
 
    ```text
    {"time":"2026-11-27T19:19:27.555Z","level":"info","message":"listening","url":"ws://127.0.0.1:7072","origin":"ws://127.0.0.1:7072"}
    viewport-relay 0.1.0 listening on ws://127.0.0.1:7072 (origin ws://127.0.0.1:7072)
    ```
 
-2. Open a second terminal in this repo for the rest. `$TOKEN` is set only in the first, so export the same value here:
+2. Open a second terminal in this repo for the rest. The token is set only in the first, so export the same value here:
 
    ```bash
-   export TOKEN='paste the token from step 1'   # in step 1's terminal: echo "$TOKEN"
+   export VIEWPORT_RELAY_TOKEN='paste the token from step 1'   # in step 1's terminal: echo "$VIEWPORT_RELAY_TOKEN"
    curl -s localhost:7072/health                 # {"ok":true}
    ```
 
@@ -93,7 +96,8 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    session through a relay; by default it uses an in-process stand-in, and with these two variables set it uses the
    relay from step 1 instead. Step 1's single token admits both roles, so whoever holds it can also register
    daemons and open viewers on your relay; that is fine on loopback, but whenever a token goes into pair links,
-   start the relay with `--daemon-token` and `--viewer-token` and put only the viewer token in the links.
+   start the relay with `VIEWPORT_RELAY_DAEMON_TOKENS` and `VIEWPORT_RELAY_VIEWER_TOKENS` instead and put only the
+   viewer token in the links.
 
    This needs the daemon's 0.32 rebuild, which is its default branch from that release onward. Older checkouts
    have no `examples/ts/pair-relay`; check with `ls examples/ts/pair-relay` after cloning. Clone it next to this
@@ -103,8 +107,7 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    cd .. && git clone https://github.com/viewportai/daemon.git daemon && cd daemon
    ls examples/ts/pair-relay          # missing: this checkout predates the 0.32 rebuild
    corepack pnpm install && corepack pnpm exec tsup   # on Node 25+: npm i -g corepack first
-   VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 VIEWPORT_RELAY_TOKEN="$TOKEN" \
-     corepack pnpm exec tsx examples/ts/pair-relay/main.ts
+   VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 corepack pnpm exec tsx examples/ts/pair-relay/main.ts   # token from step 2
    ```
 
    The relay from step 1 logs the daemon's hub coming online. With separate tokens, pass `viewerToken` to
@@ -132,7 +135,9 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
   register a hub, and browsers pass the token as a WebSocket subprotocol.
   [`separate-tokens`](examples/ts/separate-tokens/main.ts)
 - **Mount it on a server you already run.** `handleUpgrade` and `handleRequest` attach to any Node HTTP server
-  behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token. If that
+  behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token. The relay's
+  caps then only see sockets that reach the upgrade: set your server's header, request and TLS handshake timeouts
+  and `maxConnections`, and cap sockets per IP yourself ([SECURITY.md](SECURITY.md#known-limits)). If that
   server sits behind a proxy, list it in `trustedProxies`, or per-IP limits apply to the proxy's address and so to
   everyone at once. `handleUpgrade` takes over every upgrade it is given (it answers 404 for paths that are not
   the relay's), so route by path first if your server has WebSocket endpoints of its own: pass only `/v1/daemon`
@@ -154,31 +159,29 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
 - **Relay tokens are operator credentials, not daemon access.** They decide who may use the relay. Pairing and
   every request go through the daemon's key, so a malicious relay or token holder can deny service but cannot read
   a channel or pair with a daemon.
-- **Denial-of-service bounds (defaults, all overridable).** Upgrades are limited to 120 per minute per IP (plain
-  HTTP 429 past twice that); connections are capped at 2,000 in total, 50 per IP and 64 viewers per hub; messages
-  at 65,600 bytes; each socket's buffer at 4 MiB, and every socket's buffers together at 256 MiB
-  (`maxRelayBufferedBytes`): past that the largest holders, viewer or daemon, are closed (4013) until the relay is
-  back under, and new upgrades are refused (4008) meanwhile. The daemon socket is shared by every viewer of its hub, so its
-  buffer is accounted per viewer: the viewer holding the largest share over its fair share is cut (4013), never
-  the daemon for a viewer's traffic. Past twice the budget, viewer traffic is held back; past four times (only
-  possible when one message exceeds twice the budget), or without draining at least `min(64 KiB, budget / 4)` in
-  10 s, the daemon socket is closed. Drain progress is measured through a 64 KiB write window with at most 1 MiB
-  unread (each window acked by a ping the daemon answers), so it shows on TCP and TLS alike, whatever the kernel
-  buffers. A viewer cut for not reading backs off per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
-- **Known limits.** State is in memory in one process: a restart drops every connection and clients reconnect.
-  The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
-  across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.
-  Per-IP limits do not stop a distributed flood from filling the global connection cap; they count an IPv6 client
-  by its /64. `--open` admits anyone on loopback and refuses requests carrying X-Forwarded-For, Forwarded or
-  X-Real-IP, or a non-loopback Origin; never put it behind a reverse proxy. When a daemon stalls, a viewer whose
-  unread bytes pass its fair share is cut (4013), not paused: viewers must keep their traffic small. Viewers waiting
-  on an offline hub hold a slot of `maxViewersPerHub` until they leave; there is no timeout for them. The vendored
-  wire contract (`spec/vendor/daemon-wire.md`) only proves the relay's copy matches a daemon commit; re-vendor and
-  point the check at the public daemon once it is published. One holder of an IPv6 /48 has 65,536 /64 keys, so the
-  per-IP caps and backoff do not bound a viewer-token holder with one prefix; the real bounds are the global caps
-  (connections, viewers per hub) and the relay-wide buffer budget. That budget counts each socket's send buffers
-  and held messages, not ws's buffer for a message still arriving in fragments (up to `maxMessageBytes` per
-  socket).
+- **Denial-of-service bounds (defaults, all overridable).** "Per IP" below means an IPv4 address or an IPv6 /64.
+  - Before the upgrade, on the server `listen` creates: a socket gets 10 s to send its headers (and to finish a TLS
+    handshake), and at most 16 per IP and 512 in all may wait to become a session; past either, new sockets are
+    destroyed at once. A trusted proxy counts only toward the 512.
+  - Upgrades: 120 per minute per IP, refused with 4008, and plain HTTP 429 past twice that.
+  - Sessions: 2,000 in total, 50 per IP and 64 viewers per hub, refused with 4008. Behind a trusted proxy these
+    count the client's forwarded address.
+  - Messages: 65,600 bytes. Viewer socket buffers: 4 MiB each (`maxBufferedBytes`), past which the viewer is closed
+    (4013). All buffers together: 256 MiB (`maxRelayBufferedBytes`), checked every 250 ms and at each upgrade: past
+    it the largest holders, viewer or daemon, are closed (4013) until the relay is back under, and new upgrades are
+    refused (4008) meanwhile.
+  - The daemon socket is shared by every viewer of its hub, so its 4 MiB budget is accounted per viewer: the viewer
+    holding the largest share over its fair share is cut (4013), never the daemon for a viewer's traffic. Past
+    twice the budget, or while bytes of cut viewers alone exceed it, viewer traffic is held back and resumes below
+    the budget. Past four times (only possible when one message exceeds twice the budget), or held back without
+    draining at least `min(64 KiB, budget / 4)` in 10 s, the daemon socket is closed. Drain progress is measured
+    through a 64 KiB write window with at most 1 MiB unread (each window acked by a ping the daemon answers), so it
+    shows on TCP and TLS alike, whatever the kernel buffers.
+  - A viewer cut for not reading backs off per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
+- **Known limits.** The per-IP caps do not bound a holder of an IPv6 /48 or a distributed flood, token holders can
+  deny service, `--open` must never sit behind a proxy, and a plain `ws://` public URL sends tokens in cleartext.
+  The full list is in [SECURITY.md](SECURITY.md#known-limits); operational limits (in-memory state, the vendored
+  contract, the unverified container) are in [CHANGELOG.md](CHANGELOG.md#known-limits).
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 

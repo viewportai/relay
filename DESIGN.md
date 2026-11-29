@@ -11,8 +11,8 @@ service, no database. It routes ciphertext: authorization to watch or control a 
 ## 1. Quickstart
 
 ```bash
-export TOKEN=$(openssl rand -hex 32)
-node dist/bin.js --token "$TOKEN"     # from source; listens on 127.0.0.1:7072; the token admits both roles
+export VIEWPORT_RELAY_TOKEN=$(openssl rand -hex 32)
+node dist/bin.js     # from source; listens on 127.0.0.1:7072; the token admits both roles (env, not --token: ps shows flags)
 ```
 
 After the first release the same CLI ships as `npx @viewportai/relay` and as a container image built from the

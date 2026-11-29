@@ -87,7 +87,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): CliCo
     if (!token && daemons.length === 0 && viewers.length === 0) {
       throw new RelayError(
         "relay.invalid_config",
-        'No token. Pass --token "$(openssl rand -hex 32)" (or VIEWPORT_RELAY_TOKEN), or --open on loopback.',
+        'No token. Set VIEWPORT_RELAY_TOKEN="$(openssl rand -hex 32)" (--token works too, but shows in ps), or --open on loopback.',
       );
     }
     // Name the flag or variable a bad token came from before the library checks it again.

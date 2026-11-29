@@ -22,3 +22,36 @@ The hosted-era relay protocol that predates wire v1 (earlier history in this rep
 ## Scope
 
 In scope: this package (registration, admission, routing, limits, the HTTP endpoints) and the relay side of the wire protocol. Out of scope for v1, by design: hiding metadata from the relay operator (hub ids, client IPs, connection counts, sizes, timing, the daemon `name` sent at registration, up to 128 characters, and the reason text on a daemon's channel close, passed to the viewer in plain text), and denial of service by a malicious relay operator. The daemon has its own repository and policy.
+
+## Known limits
+
+These are known and accepted for v0.1. Each is a way the relay can be degraded or misused within its design, not a
+way to read or alter a channel.
+
+- **`--open` behind a proxy.** `--open` (`openAdmission()`) admits anyone whose socket comes from loopback. It refuses
+  requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, or a non-loopback `Origin`, but a reverse proxy on
+  the same host that strips those headers makes every client look local. Never put an `--open` relay behind a proxy.
+- **IPv6 /48 bypass of per-IP caps.** Per-IP limits (sessions, sockets before upgrade, upgrade rate, backoff) key an
+  IPv6 client by its /64. One holder of a /48 has 65,536 /64 keys, so those caps do not bound it; the global caps
+  and the relay-wide buffer budget do.
+- **Distributed floods fill the global caps.** Per-IP caps do not stop many IPs from filling the 2,000 session cap
+  or the 512 sockets allowed before upgrade, after which honest daemons and viewers are refused until the flood
+  stops. Put a network-level rate limiter in front of a relay exposed to the internet.
+- **Viewers of an offline hub hold slots with no timeout.** A viewer waiting for its hub to come online holds one of
+  the hub's `maxViewersPerHub` slots (and a session slot) until it leaves.
+- **Token holders can deny service.** A viewer token admits viewers for any hub id. A holder can fill a hub's viewer
+  slots, or open viewers that stop reading and use the relay-wide buffer budget, which closes the largest holders
+  (possibly honest ones) while the relay is over it. Give viewer tokens only to people you would trust with that.
+- **The relay-wide budget is approximate.** `maxRelayBufferedBytes` counts each socket's send buffer and held
+  messages, not ws's buffer for a message still arriving in fragments (up to `maxMessageBytes` per socket), and it is
+  checked every 250 ms and at each upgrade, so memory can overshoot it between checks.
+- **A plain `ws://` public URL sends tokens in cleartext.** Off loopback, daemons and viewers dialing a `ws://` URL
+  send their relay token unencrypted. The relay warns at startup (`cleartext_public_url`); use `wss://`, with TLS on
+  the relay (`--tls-cert`, `--tls-key`) or at a terminator in front of it.
+- **Tokens on the command line are visible.** `--token`, `--daemon-token`, `--viewer-token` and `--admin-token` show
+  up in `ps` for every user on the machine. Use their environment twins (`VIEWPORT_RELAY_TOKEN` and the rest).
+- **Embedders must cap sockets before the upgrade themselves.** The relay's limits on sockets that have not reached
+  a session (16 per IP, 512 in all, headers within 10 s) apply only to the server `listen()` creates. With
+  `handleUpgrade` on your own server, the relay sees a socket only once its upgrade request is complete: set the
+  server's `headersTimeout`, `requestTimeout`, `maxConnections` and TLS `handshakeTimeout`, and count sockets per IP
+  on its `connection` event, or a peer with no token can hold sockets until the process runs out of file handles.
