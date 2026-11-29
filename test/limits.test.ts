@@ -1,8 +1,17 @@
 import type { Socket } from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
 import type { WebSocket } from "ws";
+import { openAdmission } from "../src/admission.js";
 import { CLOSE } from "../src/errors.js";
-import { DEFAULT_LIMITS, FixedWindowRateLimiter, RecentTokens, resolveLimits } from "../src/limits.js";
+import {
+  DEFAULT_LIMITS,
+  FixedWindowRateLimiter,
+  type OffenderTable,
+  RecentTokens,
+  resolveBackoff,
+  resolveLimits,
+} from "../src/limits.js";
+import { createRelay } from "../src/relay.js";
 import { daemonKey, decodeCloseBody, OP, type TestRelay, testRelay } from "../src/testing/index.js";
 import { raw, sleep, until } from "./helpers.js";
 
@@ -48,6 +57,29 @@ describe("limits (wire 6.3)", () => {
       expect(() => resolveLimits({ [name]: 5 } as never)).toThrow(/Unknown limit/);
     }
     expect(resolveLimits({ maxConnections: undefined as never }).maxConnections).toBe(2000);
+  });
+
+  test("bad backoff options are config errors", () => {
+    const bad = [
+      { baseMs: Number.NaN },
+      { maxMs: -1 },
+      { ttlMs: 1.5 },
+      { maxEntries: 0 },
+      { graceStrikes: -1 },
+      { graceStrikes: 0.5 },
+      { baseMs: "5" as never },
+      { nope: 1 } as never,
+    ];
+    for (const backoff of bad) {
+      expect(() => resolveBackoff(backoff)).toThrow(expect.objectContaining({ code: "relay.invalid_config" }));
+      expect(() => createRelay({ admission: openAdmission(), backoff }).close()).toThrow(/[Bb]ackoff option/);
+    }
+    expect(resolveBackoff({ graceStrikes: 0, baseMs: 10 })).toMatchObject({ graceStrikes: 0, baseMs: 10 });
+    // The relay forgives one cut by default, also when graceStrikes is passed as undefined.
+    const offenders = (relay: unknown) => (relay as { offenders: OffenderTable }).offenders.options.graceStrikes;
+    const relay = createRelay({ admission: openAdmission(), backoff: { graceStrikes: undefined } });
+    expect(offenders(relay)).toBe(1);
+    void relay.close();
   });
 
   test("an oversize viewer message closes it with 1009 and the daemon hears it", async () => {

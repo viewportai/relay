@@ -213,6 +213,27 @@ const DEFAULT_BACKOFF: Readonly<BackoffOptions> = Object.freeze({
   graceStrikes: 0,
 });
 
+/** Fills in defaults and refuses unknown keys and values that are not integers in range (0 allowed for graceStrikes). */
+export function resolveBackoff(overrides: Partial<BackoffOptions> = {}): BackoffOptions {
+  const options = { ...DEFAULT_BACKOFF };
+  for (const [key, value] of Object.entries(overrides)) {
+    if (value === undefined) continue;
+    if (!Object.hasOwn(DEFAULT_BACKOFF, key)) {
+      throw new RelayError("relay.invalid_config", `Unknown backoff option "${key}".`, { details: { key } });
+    }
+    const min = key === "graceStrikes" ? 0 : 1;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < min) {
+      throw new RelayError(
+        "relay.invalid_config",
+        `Backoff option "${key}" must be ${min === 0 ? "a non-negative" : "a positive"} integer.`,
+        { details: { key, value } },
+      );
+    }
+    options[key as keyof BackoffOptions] = value;
+  }
+  return options;
+}
+
 interface Offense {
   strikes: number;
   blockedUntil: number;
@@ -232,7 +253,7 @@ export class OffenderTable {
   readonly options: BackoffOptions;
 
   constructor(options: Partial<BackoffOptions> = {}) {
-    this.options = { ...DEFAULT_BACKOFF, ...options };
+    this.options = resolveBackoff(options);
   }
 
   get size(): number {

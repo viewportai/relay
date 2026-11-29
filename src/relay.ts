@@ -274,7 +274,8 @@ class RelayServer implements Relay {
       anonymous: new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000),
       token: new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000),
     };
-    this.offenders = new OffenderTable({ graceStrikes: 1, ...options.backoff });
+    // The relay forgives one cut unless told otherwise; an explicit `graceStrikes: undefined` keeps that default.
+    this.offenders = new OffenderTable({ graceStrikes: 1, ...definedOnly(options.backoff) });
     this.guard = new SocketGuard({
       maxPending: this.limits.maxPendingSockets,
       maxPendingPerIp: this.limits.maxPendingSocketsPerIp,
@@ -1189,6 +1190,10 @@ function closeCodeForDaemon(code: number): number {
   if (code === 1005) return CLOSE.normal;
   if (code === 1006 || code === 1015 || code < 1000 || code > 4999) return CLOSE.goingAway;
   return code;
+}
+
+function definedOnly<T extends object>(value: T | undefined): Partial<T> {
+  return Object.fromEntries(Object.entries(value ?? {}).filter(([, v]) => v !== undefined)) as Partial<T>;
 }
 
 function labelText(labels: Record<string, string>): string {
