@@ -18,7 +18,10 @@ export interface AdmissionRequest {
   forwarded?: boolean;
   /** The upgrade's `Origin` header, when it carried one (browsers always send it). */
   origin?: string;
-  /** Aborted when the relay closes: a slow admission can stop early. The relay refuses the socket either way. */
+  /**
+   * Aborted when the relay closes or when admission has taken `registerTimeoutMs`: a slow admission can stop early.
+   * Past that deadline the relay refuses the socket with 1011 whatever admission later returns.
+   */
   signal?: AbortSignal;
 }
 

@@ -4,7 +4,7 @@ import { CLOSE } from "../src/errors.js";
 import { createRelay, openAdmission, type Relay, tokenAdmission } from "../src/index.js";
 import { connectDaemon, connectViewer, daemonKey, type TestRelay, testRelay } from "../src/testing/index.js";
 import { parseUpgradeAuth } from "../src/upgrade.js";
-import { DAEMON_TOKEN, raw, TOKEN, VIEWER_TOKEN } from "./helpers.js";
+import { DAEMON_TOKEN, raw, TOKEN, until, VIEWER_TOKEN } from "./helpers.js";
 
 let r: TestRelay | undefined;
 afterEach(async () => {
@@ -101,6 +101,46 @@ describe("token auth forms (wire 6.1)", () => {
     });
     const socket = raw(`${r.url}/v1/daemon`);
     expect((await socket.closed).code).toBe(CLOSE.internalError);
+  });
+
+  test("admission that does not answer within registerTimeoutMs is refused with 1011 and its signal aborts", async () => {
+    const signals: AbortSignal[] = [];
+    r = await testRelay({
+      limits: { registerTimeoutMs: 100 },
+      admission: ({ signal }) => {
+        if (signal) signals.push(signal);
+        return new Promise(() => {});
+      },
+    });
+    const socket = raw(`${r.url}/v1/viewer?hub=${daemonKey().hub}`);
+    expect((await socket.closed).code).toBe(CLOSE.internalError);
+    expect(signals).toHaveLength(1);
+    expect(signals[0]!.aborted).toBe(true);
+  });
+
+  test("upgrades waiting on admission count toward maxConnections", async () => {
+    const waiting: (() => void)[] = [];
+    r = await testRelay({
+      limits: { maxConnections: 2, registerTimeoutMs: 5_000 },
+      admission: () =>
+        new Promise((resolve) => {
+          waiting.push(() => resolve({ ok: true }));
+        }),
+    });
+    const hub = daemonKey().hub;
+    const first = raw(`${r.url}/v1/viewer?hub=${hub}`);
+    const second = raw(`${r.url}/v1/viewer?hub=${hub}`);
+    await until(() => waiting.length === 2);
+    const third = raw(`${r.url}/v1/viewer?hub=${hub}`);
+    expect(JSON.parse((await third.next()) as string)).toMatchObject({ code: "relay.rate_limited" });
+    expect((await third.closed).code).toBe(CLOSE.rateLimited);
+    expect(waiting).toHaveLength(2); // refused before admission was asked
+    for (const go of waiting) go();
+    await first.opened;
+    await second.opened;
+    expect(r.relay.stats().connections).toBe(2);
+    first.ws.close();
+    second.ws.close();
   });
 
   test("a custom admission sees role, token, hub and ip", async () => {

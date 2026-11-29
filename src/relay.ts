@@ -333,7 +333,8 @@ class RelayServer implements Relay {
         now: () => this.clock.now(),
         wss: this.wss,
         originKnown: () => this.publicOrigin !== undefined,
-        connectionCount: () => this.sessions.size,
+        // This upgrade is in `upgrading` itself; every other one in there holds a socket too.
+        connectionCount: () => this.sessions.size + Math.max(0, this.upgrading.size - 1),
         ipCount: (ip) => this.perIp.get(limitKey(ip)) ?? 0,
         hubViewerCount: (hub) => this.hubs.get(hub)?.viewers.size ?? 0,
         count: (metric, labels) => this.count(metric, labels),
@@ -344,6 +345,7 @@ class RelayServer implements Relay {
         },
         warn: (message, fields) => this.logger.warn(message, fields),
         signal: this.closing.signal,
+        refused: () => this.upgrading.delete(socket),
         accept: (role, ws, context) => {
           this.upgrading.delete(socket);
           if (role === "daemon") this.acceptDaemon(ws, context.ip);

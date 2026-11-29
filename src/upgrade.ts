@@ -56,16 +56,25 @@ interface UpgradeHost {
   wss: Record<Role, WebSocketServer>;
   /** False while the relay has no public origin (no public_url and not listening): daemons are refused. */
   originKnown(): boolean;
+  /** Live sockets plus other upgrades still in flight (not yet accepted or refused). */
   connectionCount(): number;
+  /** This upgrade was refused: it no longer counts as in flight. */
+  refused?(): void;
   ipCount(ip: string): number;
   hubViewerCount(hub: string): number;
   count(metric: string, labels?: Record<string, string>): void;
   /** Milliseconds a viewer from this IP must still wait to attach to this hub after cuts (slow consumer), or 0. */
   backoff(ip: string, hub: string): number;
   warn(message: string, fields: Record<string, unknown>): void;
-  /** Aborted when the relay closes; handed to admission. */
+  /** Aborted when the relay closes; handed to admission (with the admission deadline). */
   signal?: AbortSignal;
   accept(role: Role, ws: WebSocket, context: { ip: string; hub?: string; principal?: string }): void;
+}
+
+class AdmissionTimeout extends Error {
+  constructor() {
+    super("admission did not answer within registerTimeoutMs");
+  }
 }
 
 /** Proxy headers from a peer that is not a trusted proxy are warned about once per process. */
@@ -131,6 +140,7 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
     });
   }
   const reject = (result: string, code: number, retryAfterMs?: number) => {
+    host.refused?.();
     host.count("relay_upgrades_total", { role, result });
     rejectWithClose(wss, req, socket, head, code, retryAfterMs);
   };
@@ -162,21 +172,43 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
     if (wait > 0) return reject("backoff", CLOSE.rateLimited, wait);
   }
 
+  // Upgrades waiting on admission hold sockets too: they count toward the total cap before admission is asked.
+  if (host.connectionCount() >= host.limits.maxConnections) {
+    return reject("cap_total", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  }
+
+  // Admission gets registerTimeoutMs to answer; past it the socket is refused with 1011 and its signal aborts.
   let decision: AdmissionResult;
+  const deadline = new AbortController();
+  const timer = setTimeout(() => deadline.abort(), host.limits.registerTimeoutMs);
   try {
     const origin = req.headers.origin;
-    decision = await host.admission({
-      role,
-      token: auth.token,
-      ip,
-      forwarded,
-      ...(origin !== undefined ? { origin } : {}),
-      ...(host.signal ? { signal: host.signal } : {}),
-      ...(hub ? { hub } : {}),
-    });
+    const signal = host.signal ? AbortSignal.any([host.signal, deadline.signal]) : deadline.signal;
+    const timedOut = new Promise<never>((_, fail) =>
+      deadline.signal.addEventListener("abort", () => fail(new AdmissionTimeout()), { once: true }),
+    );
+    decision = await Promise.race([
+      host.admission({
+        role,
+        token: auth.token,
+        ip,
+        forwarded,
+        signal,
+        ...(origin !== undefined ? { origin } : {}),
+        ...(hub ? { hub } : {}),
+      }),
+      timedOut,
+    ]);
   } catch (error) {
-    host.warn("admission_error", { role, ip, error: error instanceof Error ? error.message : String(error) });
-    return reject("admission_error", CLOSE.internalError);
+    const timeout = error instanceof AdmissionTimeout;
+    host.warn(timeout ? "admission_timeout" : "admission_error", {
+      role,
+      ip,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return reject(timeout ? "admission_timeout" : "admission_error", CLOSE.internalError);
+  } finally {
+    clearTimeout(timer);
   }
   if (socket.destroyed) return;
   if (!decision.ok) {
