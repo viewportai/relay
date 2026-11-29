@@ -197,7 +197,8 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     up the proxy's 50 connections or 120 upgrades a minute for everyone. The relay logs `proxy_headers_untrusted`
     once per process when `X-Forwarded-For`, `Forwarded` or `X-Real-IP` arrives from an unlisted peer.
   - Auth: a non-bearer `Authorization`, two `auth.` entries, `auth.` without `viewport.relay.v1`, or header and
-    protocol tokens that disagree are 4001. Tokens are tchar and at least 16 characters.
+    protocol tokens that disagree are 4001. Tokens are tchar, at least 16 characters, with at least
+    min(8, length / 4) distinct characters and not a constant-step sequence (`lowEntropyToken`), checked at startup.
   - One register attempt per challenge, 10 s to answer. Only a register that cannot prove its key (a bad proof,
     or a non-canonical daemon key) is 4010, which a daemon treats as fatal. No answer in time is 1011, a register
     that does not parse or lacks its fields is 1002, and a binary frame before registration is 1003: a daemon

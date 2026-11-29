@@ -326,7 +326,10 @@ class RelayServer implements Relay {
       throw new RelayError("relay.invalid_config", `openAdmission() only listens on loopback, not "${host}".`);
     }
     if (!this.publicOrigin && !loopback) {
-      throw new RelayError("relay.invalid_config", "Set publicUrl (the URL daemons dial) to listen off loopback.");
+      throw new RelayError(
+        "relay.invalid_config",
+        "Set the public URL daemons dial (publicUrl; on the CLI --public-url or VIEWPORT_RELAY_PUBLIC_URL) to listen off loopback.",
+      );
     }
     // Sockets that never finish a request are closed after headersTimeoutMs (TLS: handshake too), and counted per IP
     // and in total until they become a session: the session caps never see them. Responses carry Connection: close,

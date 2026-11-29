@@ -60,8 +60,9 @@ it on push, and the container's runtime and healthcheck are not verified.
 
 Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs the daemon repo.
 
-1. Start a relay on loopback. The token admits daemons and viewers; it must be at least 16 RFC 7230 token characters.
-   Leave it running; Ctrl-C stops it.
+1. Start a relay on loopback. The token admits daemons and viewers; it must be at least 16 RFC 7230 token characters
+   and look random: the relay refuses a token with fewer distinct characters than min(8, length / 4), or one whose
+   characters step by a constant (`aaaa...`, `abcd...`). Leave it running; Ctrl-C stops it.
 
    ```bash
    export VIEWPORT_RELAY_TOKEN=$(openssl rand -hex 32)

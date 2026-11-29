@@ -1,5 +1,6 @@
+import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, test } from "vitest";
-import { isOpenAdmission } from "../src/admission.js";
+import { isOpenAdmission, lowEntropyToken } from "../src/admission.js";
 import { CLOSE } from "../src/errors.js";
 import { createRelay, openAdmission, type Relay, tokenAdmission } from "../src/index.js";
 import { connectDaemon, connectViewer, daemonKey, type TestRelay, testRelay } from "../src/testing/index.js";
@@ -185,6 +186,18 @@ describe("parseUpgradeAuth", () => {
 });
 
 describe("tokenAdmission and openAdmission", () => {
+  test("tokens too regular to be random are refused; random hex tokens of 16 and 64 characters pass", () => {
+    for (const bad of ["aaaaaaaaaaaaaaaa", "abababababababababababab", "abcdefghijklmnopqrst", "zyxwvutsrqponmlk"]) {
+      expect(lowEntropyToken(bad)).toBe(true);
+      expect(() => tokenAdmission({ token: bad })).toThrow(/too regular/);
+    }
+    for (let i = 0; i < 2_000; i++) {
+      expect(lowEntropyToken(randomBytes(8).toString("hex"))).toBe(false);
+      expect(lowEntropyToken(randomBytes(32).toString("hex"))).toBe(false);
+    }
+    expect(() => tokenAdmission({ viewers: ["qqqqqqqqqqqqqqqqqqqq"] })).toThrow(/^viewer token: .*too regular/);
+  });
+
   test("reads VIEWPORT_RELAY_TOKEN by default and refuses to run without a token", async () => {
     const saved = process.env.VIEWPORT_RELAY_TOKEN;
     try {

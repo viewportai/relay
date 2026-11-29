@@ -105,7 +105,11 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): CliCo
     if (fromEnv !== undefined) limits[name] = Number(fromEnv);
   }
   for (const entry of values.limit ?? []) {
-    const [name = "", value = ""] = entry.split("=");
+    const parts = entry.split("=");
+    if (parts.length !== 2) {
+      throw new RelayError("relay.invalid_config", `Invalid --limit "${entry}": expected name=value.`);
+    }
+    const [name = "", value = ""] = parts;
     if (!Object.hasOwn(DEFAULT_LIMITS, name)) throw new RelayError("relay.invalid_config", `Unknown limit "${name}".`);
     limits[name as keyof RelayLimits] = Number(value);
   }

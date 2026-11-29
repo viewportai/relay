@@ -46,7 +46,23 @@ export interface TokenAdmissionOptions {
   viewers?: readonly string[];
 }
 
-/** Throws unless `token` is RFC 7230 token characters and long enough. `where` names its source in the message. */
+/**
+ * True for a token too regular to be random: fewer distinct characters than min(8, length / 4), or characters that
+ * step by a constant (`abcd...`, `zyxw...`; `aaaa...` and `abab...` fall to the first rule). A random
+ * token passes with overwhelming odds: a 16-character hex token has fewer than 4 distinct characters with
+ * probability under 1e-9, and a 32-character one fewer than 8 with probability under 1e-9.
+ */
+export function lowEntropyToken(token: string): boolean {
+  if (new Set(token).size < Math.min(8, Math.floor(token.length / 4))) return true;
+  const step = token.charCodeAt(1) - token.charCodeAt(0);
+  for (let i = 2; i < token.length; i++) if (token.charCodeAt(i) - token.charCodeAt(i - 1) !== step) return false;
+  return true;
+}
+
+/**
+ * Throws unless `token` is RFC 7230 token characters, long enough and not visibly low-entropy (`lowEntropyToken`).
+ * `where` names its source in the message.
+ */
 export function checkToken(token: string, where: string): void {
   if (!isTokenChars(token)) {
     throw new RelayError("relay.invalid_config", `${where}: tokens must be RFC 7230 token characters.`);
@@ -55,6 +71,12 @@ export function checkToken(token: string, where: string): void {
     throw new RelayError(
       "relay.invalid_config",
       `${where}: tokens must be at least ${MIN_TOKEN_CHARS} characters (try \`openssl rand -hex 32\`).`,
+    );
+  }
+  if (lowEntropyToken(token)) {
+    throw new RelayError(
+      "relay.invalid_config",
+      `${where}: this token is too regular to be random (too few distinct characters, or a sequence); generate one with \`openssl rand -hex 32\`.`,
     );
   }
 }

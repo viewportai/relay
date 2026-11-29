@@ -60,6 +60,13 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
     expect(() => parseCli([], { VIEWPORT_RELAY_DAEMON_TOKENS: "short" })).toThrow(/^VIEWPORT_RELAY_DAEMON_TOKENS: /);
     expect(() => parseCli(["--viewer-token", "short"], {})).toThrow(/^--viewer-token: /);
     expect(() => parseCli([], { VIEWPORT_RELAY_VIEWER_TOKENS: "short" })).toThrow(/^VIEWPORT_RELAY_VIEWER_TOKENS: /);
+    expect(() => parseCli(["--limit", "maxConnections=5=6"], env)).toThrow(/expected name=value/);
+    expect(() => parseCli(["--limit", "maxConnections"], env)).toThrow(/expected name=value/);
+    // Long enough but not random: refused at startup, naming where the token came from.
+    expect(() => parseCli(["--token", "aaaaaaaaaaaaaaaaaaaaaaaa"], {})).toThrow(/^--token: .*too regular/);
+    expect(() => parseCli([], { VIEWPORT_RELAY_TOKEN: "abababababababababababab" })).toThrow(/too regular/);
+    expect(() => parseCli(["--viewer-token", "ABCDEFGHIJKLMNOPQRSTUVWX"], {})).toThrow(/too regular/);
+    expect(() => parseCli(["--admin-token", "zzzzzzzzzzzzzzzzzzzz", "--token", TOKEN], {})).not.toThrow(); // checked by createRelay
     expect(parseCli(["--help"], {})).toBe("help");
     expect(parseCli(["-v"], {})).toBe("version");
   });
@@ -76,6 +83,12 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
     expect(bad.err.join("")).toMatch(/No token/);
     const unlistenable = io();
     expect((await runCli(["--token", TOKEN, "--host", "0.0.0.0", "--port", "0"], {}, unlistenable.io)).code).toBe(1);
+    expect(unlistenable.err.join("")).toMatch(/--public-url or VIEWPORT_RELAY_PUBLIC_URL/);
+    const regularAdmin = io();
+    expect((await runCli(["--token", TOKEN, "--admin-token", "zzzzzzzzzzzzzzzzzzzz"], {}, regularAdmin.io)).code).toBe(
+      1,
+    );
+    expect(regularAdmin.err.join("")).toMatch(/adminToken: .*too regular/);
 
     const run = io();
     const { code, relay } = await runCli(["--token", TOKEN, "--port", "0"], {}, run.io);
