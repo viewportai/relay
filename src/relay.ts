@@ -234,6 +234,8 @@ class RelayServer implements Relay {
   private readonly hubs = new Map<string, Hub>();
   private readonly sessions = new Set<DaemonSession | ViewerSession>();
   private readonly perIp = new Map<string, number>();
+  /** Viewer sessions per IP key (also counted in `perIp`): they may not take the daemon reserve. */
+  private readonly perIpViewers = new Map<string, number>();
   private readonly counters = new Map<string, number>();
   private readonly ipSalt = randomBytes(32);
   private readonly requestHandler: (req: IncomingMessage, res: ServerResponse) => void;
@@ -435,7 +437,7 @@ class RelayServer implements Relay {
           if (over) this.checkMemory();
           return over;
         },
-        ipCount: (ip) => this.perIp.get(limitKey(ip)) ?? 0,
+        ipCount: (ip, role) => (role === "viewer" ? this.perIpViewers : this.perIp).get(limitKey(ip)) ?? 0,
         hubViewerCount: (hub) => this.hubs.get(hub)?.viewers.size ?? 0,
         count: (metric, labels) => this.count(metric, labels),
         backoff: (ip, hub) => {
@@ -514,6 +516,7 @@ class RelayServer implements Relay {
     this.sessions.add(session);
     const key = limitKey(session.ip);
     this.perIp.set(key, (this.perIp.get(key) ?? 0) + 1);
+    if (session.kind === "viewer") this.perIpViewers.set(key, (this.perIpViewers.get(key) ?? 0) + 1);
     session.ws.on("pong", () => {
       session.alive = true;
     });
@@ -530,9 +533,8 @@ class RelayServer implements Relay {
   private release(session: DaemonSession | ViewerSession): void {
     if (!this.sessions.delete(session)) return;
     const key = limitKey(session.ip);
-    const n = (this.perIp.get(key) ?? 1) - 1;
-    if (n <= 0) this.perIp.delete(key);
-    else this.perIp.set(key, n);
+    decrement(this.perIp, key);
+    if (session.kind === "viewer") decrement(this.perIpViewers, key);
   }
 
   private closeSocket(session: Session, code: number, reason?: string): void {
@@ -1216,6 +1218,12 @@ function closeCodeForDaemon(code: number): number {
   if (code === 1005) return CLOSE.normal;
   if (code === 1006 || code === 1015 || code < 1000 || code > 4999) return CLOSE.goingAway;
   return code;
+}
+
+function decrement(counts: Map<string, number>, key: string): void {
+  const n = (counts.get(key) ?? 1) - 1;
+  if (n <= 0) counts.delete(key);
+  else counts.set(key, n);
 }
 
 function definedOnly<T extends object>(value: T | undefined): Partial<T> {

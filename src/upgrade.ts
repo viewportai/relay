@@ -4,7 +4,7 @@ import type { WebSocket, WebSocketServer } from "ws";
 import type { Admission, AdmissionResult, Role } from "./admission.js";
 import { CLOSE, CLOSE_REASON } from "./errors.js";
 import { requestPath } from "./http.js";
-import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
+import { daemonReservePerIp, type FixedWindowRateLimiter, type RelayLimits } from "./limits.js";
 import { HUB_ID } from "./register.js";
 import { isTokenChars, limitKey, resolveClientIp, sha256 } from "./security.js";
 
@@ -76,7 +76,8 @@ interface UpgradeHost {
    * upgrade is refused (4008) before admission, so a slow admission cannot be filled from one IP.
    */
   admitting?: Map<string, number>;
-  ipCount(ip: string): number;
+  /** Live sessions from this IP key; with a role, only that role's. */
+  ipCount(ip: string, role?: Role): number;
   hubViewerCount(hub: string): number;
   count(metric: string, labels?: Record<string, string>): void;
   /** Milliseconds a viewer from this IP must still wait to attach to this hub after cuts (slow consumer), or 0. */
@@ -281,6 +282,10 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
   if (host.connectionCount() >= limits.maxConnections)
     return reject("cap_total", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
   if (host.ipCount(ip) >= limits.maxConnectionsPerIp) return reject("cap_ip", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  // Viewers never take the slots reserved for daemons from their IP.
+  if (role === "viewer" && host.ipCount(ip, "viewer") >= limits.maxConnectionsPerIp - daemonReservePerIp(limits)) {
+    return reject("cap_ip", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  }
   if (hub && host.hubViewerCount(hub) >= limits.maxViewersPerHub) {
     return reject("cap_hub", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
   }

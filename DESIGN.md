@@ -165,6 +165,8 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - Refusals happen after the WebSocket upgrade so browsers see the close code: 4001, 4003, 4004, 4008 (with its
     status frame first). Unknown paths are HTTP 404; an upgrade flood past twice the per-minute limit gets plain HTTP 429.
   - Connection caps (total, per IP, per hub) refuse with `relay.rate_limited` / 4008, `retry_after_ms: 5000`.
+    Viewers from one IP key may hold at most `maxConnectionsPerIp` minus a tenth of it (rounded down): the rest is
+    reserved for daemons, so viewers on a daemon's IP (a viewer-token holder on the same host) cannot lock it out.
     Upgrades still waiting on admission count toward the total cap, checked once before admission (at the cap
     nobody can be accepted, and on an embedder's server this bounds admissions in flight) and again after it.
     Admission has `registerTimeoutMs` (10 s) to answer; past it the socket is closed with 1011 and the signal

@@ -21,6 +21,10 @@ export interface RelayLimits {
   maxViewersPerHub: number;
   /** Live sockets, daemons and viewers together. */
   maxConnections: number;
+  /**
+   * Live sockets per IP (an IPv6 /64), daemons and viewers together. Viewers may hold at most this minus a tenth
+   * (rounded down), so the rest stays free for daemons from that IP.
+   */
   maxConnectionsPerIp: number;
   /**
    * Sockets connected but not yet a session (a request still arriving, a TLS handshake, an upgrade in admission),
@@ -50,6 +54,13 @@ export interface RelayLimits {
   /** How long a daemon socket may take to answer the challenge. */
   registerTimeoutMs: number;
 }
+
+/**
+ * Session slots per IP that viewers may never take, so viewers from a daemon's IP (a viewer-token holder on the
+ * same host, say) cannot lock the daemon out: a tenth of `maxConnectionsPerIp`, rounded down (5 of the default 50).
+ */
+export const daemonReservePerIp = (limits: Pick<RelayLimits, "maxConnectionsPerIp">): number =>
+  Math.floor(limits.maxConnectionsPerIp / 10);
 
 export const DEFAULT_LIMITS: Readonly<RelayLimits> = Object.freeze({
   maxMessageBytes: 65_600,

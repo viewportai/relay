@@ -433,6 +433,20 @@ describe("limits (wire 6.3)", () => {
     expect(r.relay.stats().connections).toBe(2);
   });
 
+  test("viewers from one IP cannot take the daemon reserve: 9 of 10 per-IP slots, and a daemon still registers", async () => {
+    r = await testRelay({ limits: { maxConnectionsPerIp: 10 } }); // reserve: a tenth, 1 slot
+    const viewers = [];
+    for (let i = 0; i < 9; i++) viewers.push(await r.viewer(daemonKey().hub)); // random offline hubs
+    const tenth = raw(`${r.url}/v1/viewer?hub=${daemonKey().hub}`);
+    expect(await tenth.closed).toEqual({ code: CLOSE.rateLimited, reason: "relay.rate_limited" });
+    const daemon = await r.daemon();
+    expect(r.relay.stats()).toMatchObject({ daemons: 1, viewers: 9, connections: 10 });
+    // The total still binds both roles: the IP is full now.
+    const another = raw(`${r.url}/v1/daemon`);
+    expect((await another.closed).code).toBe(CLOSE.rateLimited);
+    daemon.ws.terminate();
+  });
+
   test("total cap counts daemons and viewers together", async () => {
     r = await testRelay({ limits: { maxConnections: 2 } });
     const daemon = await r.daemon();

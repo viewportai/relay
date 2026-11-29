@@ -83,7 +83,11 @@ way to read or alter a channel.
   before upgrade, which evicts the least advanced waiting socket on each new connection: an idle flood evicts only
   idle sockets, a byte-sending one also honest clients still mid-handshake. Put a network-level rate limiter in front of a relay exposed to the internet.
 - **Viewers of an offline hub hold slots with no timeout.** A viewer waiting for its hub to come online holds one of
-  the hub's `maxViewersPerHub` slots (and a session slot) until it leaves.
+  the hub's `maxViewersPerHub` slots (and a session slot) until it leaves. Wire 6.2 keeps such a socket open until
+  the hub connects, and no close code in wire 6.4 means "waited too long" (4004 is a malformed hub id), so the relay
+  gives it no deadline. Viewers from one IP may hold at most 45 of its 50 session slots (`maxConnectionsPerIp` minus
+  a tenth, rounded down): a viewer-token holder on a daemon's IP, opening viewers to random offline hubs, cannot
+  lock that daemon out, though it can still fill the IP's viewer share and hubs' viewer slots.
 - **Token holders can deny service.** A viewer token admits viewers for any hub id. A holder can fill a hub's viewer
   slots, or open viewers that stop reading and use the relay-wide buffer budget, which closes the largest holders
   (possibly honest ones) while the relay is over it. Give viewer tokens only to people you would trust with that.

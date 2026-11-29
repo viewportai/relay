@@ -176,7 +176,8 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
     cap): 120 per one-minute window per IP, then 4008 instead of the refusal's own code, and plain HTTP 429 past
     twice that. Admitted upgrades: 120 per one-minute window per IP and token, counted whether or not a later step
     (backoff, a cap, the hub id) refuses them, then 4008 and 429 the same way.
-  - Sessions: 2,000 in total, 50 per IP and 64 viewers per hub, refused with 4008. Behind a trusted proxy these
+  - Sessions: 2,000 in total, 50 per IP (of which viewers may hold 45, keeping a tenth for daemons) and 64
+    viewers per hub, refused with 4008. Behind a trusted proxy these
     count the client's forwarded address.
   - Messages: 65,600 bytes. Viewer socket buffers: 4 MiB each (`maxBufferedBytes`), past which the viewer is closed
     (4013). All buffers together: 256 MiB (`maxRelayBufferedBytes`), checked every 250 ms and at each upgrade: past
