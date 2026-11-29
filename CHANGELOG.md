@@ -36,7 +36,8 @@ Nothing here is published yet.
   elsewhere. `handleUpgrade` and `handleRequest` mount the relay on your own server.
 - Sockets before a session (requests still arriving, TLS handshakes, upgrades in admission) are bounded on the
   server `listen()` creates: 16 per IP and 512 in all (`maxPendingSocketsPerIp`, `maxPendingSockets`), a newcomer
-  past either evicting the oldest, with headers and the TLS handshake due within `headersTimeoutMs` (10 s), a hard
+  past either evicting the least advanced (sockets that sent nothing first, then the oldest partial request or TLS
+  handshake; a socket with a complete request is never evicted and leaves its IP's count), with headers and the TLS handshake due within `headersTimeoutMs` (10 s), a hard
   lifetime of `headersTimeoutMs + registerTimeoutMs`, `Connection: close` on every HTTP response, and
   `server.maxConnections` set.
 - A startup warning (`cleartext_public_url`) when the public URL is plain `ws://` off loopback.

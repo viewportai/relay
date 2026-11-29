@@ -41,17 +41,31 @@ way to read or alter a channel.
   and the relay-wide buffer budget do.
 - **Processes on the daemon's host share its IP.** Anything running next to the daemon (its sandboxed agents
   included) connects from the same address, on loopback or on the host's public IP, and can churn connections to
-  the relay. It cannot lock the daemon out: a full per-IP pending cap evicts that IP's oldest waiting socket rather
-  than refusing the newcomer, and a correct token always reaches admission. But a process that reconnects as fast
-  as it can makes each attempt a race against its evictions, so it can slow the daemon's reconnects, and it can
-  spend that IP's refusal budget so that refusals are answered 4008 or 429 instead of 4001. Without a token it
-  cannot spend the daemon token's admitted budget, which is counted per IP and token.
+  the relay. A full per-IP pending cap (16) never refuses the newcomer: it evicts the waiting socket of that IP that
+  has made the least progress, sockets that have sent no byte first (oldest first), then the oldest that has sent
+  part of a request or of a TLS handshake (bytes count on the raw TCP socket, so a ClientHello counts). A socket
+  whose HTTP request is complete is never evicted by the cap and leaves the IP's count; from there admission's
+  deadline, the refusal budget and the 20 s lifetime bound it. What such a process can still do without a token:
+  - Idle sockets, at any rate, evict only each other and other sockets that have sent nothing. A daemon writes its
+    request (or ClientHello) as soon as it connects, so an idle flood cannot evict it, however slow its link.
+  - Sockets that each send a byte or more (a partial request line, a ClientHello) rank with honest clients still
+    mid-request, oldest first. Opening more than 16 of them within the time a daemon's socket takes from its first
+    byte to its complete request evicts that socket. On plain `ws://` that window is the time the request takes to
+    arrive (usually one segment, so near zero); on TLS it is about one round trip of handshake plus the request. So
+    a process that opens byte-sending sockets faster than 16 per round trip to a remote TLS relay can keep the
+    daemon from reconnecting for as long as it keeps that up. Each such TLS socket costs the relay a handshake,
+    which makes that flood visible (`relay_sockets_evicted_total`, `socket_evicted`).
+  - A client that connects and then waits before sending anything is indistinguishable from the idle flood and is
+    evicted with it.
+  - It can spend that IP's refusal budget, so that refusals are answered 4008 or 429 instead of 4001, but a correct
+    token is still always checked. It cannot spend the daemon token's admitted budget, counted per IP and token.
 - **Shared IPs and source-rewriting forwarders.** Per-IP limits key on the address the relay sees. Clients behind
   one NAT, CGNAT or office egress share one key, and so does everyone behind a TCP forwarder that rewrites the
   source without `X-Forwarded-For`: Docker's userland proxy (`docker-proxy`), a Kubernetes Service without
   `externalTrafficPolicy: Local`, an L4 load balancer without PROXY protocol. On a shared key, the 16 sockets allowed
   before upgrade (`maxPendingSocketsPerIp`) are shared too: many honest clients connecting at once evict each
-  other's oldest waiting sockets, and a flood on that key makes everyone's connects a race, as above. Behind such a
+  other's least advanced waiting sockets, and a byte-sending flood on that key can evict anyone mid-handshake, as
+  above. Behind such a
   forwarder, either raise the cap (`--limit maxPendingSocketsPerIp=512`, or
   `VIEWPORT_RELAY_MAX_PENDING_SOCKETS_PER_IP`) and rely on the global caps (`maxPendingSockets`, `maxConnections`),
   or use an HTTP proxy that sets `X-Forwarded-For` and list it with `--trusted-proxy`. PROXY protocol is not
@@ -60,14 +74,14 @@ way to read or alter a channel.
   guessing run is not stopped: past 120 refusals in a one-minute window from one IP its attempts are answered 4008,
   and past 240 with a plain HTTP 429 that skips the WebSocket handshake, while a correct token from the same IP is
   still checked and admitted. Each check costs `tokenAdmission()` one SHA-256 and a constant-time compare per
-  configured token, and on the server `listen()` creates, checks in flight from one IP are bounded by its 16
-  pending sockets. Tokens of at least 16
+  configured token, and at most 16 upgrades from one IP (`maxPendingSocketsPerIp`) wait on admission at once;
+  past that they are refused 4008 before admission, which only a slow custom `Admission` makes reachable. Tokens of at least 16
   random characters (`openssl rand -hex 32` gives 64) make guessing hopeless at any rate. A custom `Admission` runs
   for every such upgrade too: keep it as cheap, or cache its answers.
 - **Distributed floods fill the global caps.** Per-IP caps do not stop many IPs from filling the 2,000 session cap,
   after which honest daemons and viewers are refused until the flood stops, or from churning the 512 sockets allowed
-  before upgrade, which evicts the oldest waiting socket on each new connection and turns every honest connect into
-  a race. Put a network-level rate limiter in front of a relay exposed to the internet.
+  before upgrade, which evicts the least advanced waiting socket on each new connection: an idle flood evicts only
+  idle sockets, a byte-sending one also honest clients still mid-handshake. Put a network-level rate limiter in front of a relay exposed to the internet.
 - **Viewers of an offline hub hold slots with no timeout.** A viewer waiting for its hub to come online holds one of
   the hub's `maxViewersPerHub` slots (and a session slot) until it leaves.
 - **Token holders can deny service.** A viewer token admits viewers for any hub id. A holder can fill a hub's viewer
@@ -86,7 +100,7 @@ way to read or alter a channel.
 - **Tokens on the command line are visible.** `--token`, `--daemon-token`, `--viewer-token` and `--admin-token` show
   up in `ps` for every user on the machine. Use their environment twins (`VIEWPORT_RELAY_TOKEN` and the rest).
 - **Embedders must cap sockets before the upgrade themselves.** The relay's limits on sockets that have not reached
-  a session (16 per IP and 512 in all with the oldest evicted, headers within 10 s, closed 20 s after connecting)
+  a session (16 per IP and 512 in all with the least advanced evicted, headers within 10 s, closed 20 s after connecting)
   apply only to the server `listen()` creates; `handleRequest` still answers with `Connection: close` on yours. With
   `handleUpgrade` on your own server, the relay sees a socket only once its upgrade request is complete: set the
   server's `headersTimeout`, `requestTimeout`, `maxConnections` and TLS `handshakeTimeout`, and count sockets per IP

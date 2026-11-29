@@ -243,6 +243,8 @@ class RelayServer implements Relay {
   private pingTimer: NodeJS.Timeout | undefined;
   private memoryTimer: NodeJS.Timeout | undefined;
   private closed = false;
+  /** Upgrades waiting on admission, per IP key: at most maxPendingSocketsPerIp at once (DESIGN 6). */
+  private readonly admitting = new Map<string, number>();
   /** Upgrade sockets not yet handed to a session (admission may still be running): destroyed on close. */
   private readonly upgrading = new Set<Duplex>();
   /** Aborted on close; passed to admission so a slow lookup can stop early. */
@@ -349,8 +351,16 @@ class RelayServer implements Relay {
       if (this.closed) socket.destroy();
       else this.guard.admit(socket);
     });
-    server.on("request", (req, res) => this.handleRequest(req, res));
-    server.on("upgrade", (req, socket, head) => this.handleUpgrade(req, socket, head));
+    // A plain request is answered and its socket closed: nothing left to protect, so a full cap evicts it first.
+    server.on("request", (req, res) => {
+      this.guard.finished(req.socket);
+      this.handleRequest(req, res);
+    });
+    // A complete upgrade request: the pending caps stop evicting it (the lifetime and the pipeline bound it).
+    server.on("upgrade", (req, socket, head) => {
+      this.guard.requested(socket as Socket);
+      this.handleUpgrade(req, socket, head);
+    });
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
       server.listen(options.port ?? 7072, host, () => {
@@ -436,7 +446,11 @@ class RelayServer implements Relay {
         warn: (message, fields) => this.logger.warn(message, fields),
         limitedWarn: (message, ip, fields) => this.limitedLog("warn", message, limitKey(ip), fields),
         signal: this.closing.signal,
-        refused: () => this.upgrading.delete(socket),
+        refused: () => {
+          this.upgrading.delete(socket);
+          this.guard.finished(socket as Socket);
+        },
+        admitting: this.admitting,
         accept: (role, ws, context) => {
           this.upgrading.delete(socket);
           this.guard.settle(socket as Socket);

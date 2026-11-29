@@ -22,6 +22,11 @@ interface Entry {
   ip: string;
   socket: Socket;
   timer: NodeJS.Timeout;
+  /**
+   * `open`: no complete request yet. `requested`: a complete upgrade request is in the pipeline (never evicted by a
+   * cap, not counted toward its IP key's cap). `finished`: refused or answered, waiting to close (evicted first).
+   */
+  state: "open" | "requested" | "finished";
 }
 
 /**
@@ -30,10 +35,15 @@ interface Entry {
  * maxConnectionsPerIp) only see sockets that reach the upgrade, so without this an unauthenticated peer could hold
  * file handles until the process runs out.
  *
- * A full cap never refuses the newcomer: it destroys the oldest pending socket of that IP key (or, for the total
- * cap, the oldest anywhere). A peer that holds the cap with idle sockets therefore cannot lock out a client that
- * connects and sends its upgrade at once; that client's socket is the newest and settles within milliseconds. Each
- * pending socket also has a hard lifetime, so nothing (keep-alive, slow requests) keeps one pending forever.
+ * A full cap never refuses the newcomer: it destroys the pending socket that has made the least progress. Sockets
+ * already refused or answered go first, then sockets that have sent nothing (oldest first), then sockets that have
+ * sent part of a request or a TLS handshake (oldest first). Bytes are counted on the raw TCP socket, so a TLS ClientHello counts. A socket that has delivered
+ * a complete upgrade request (`requested`) is never evicted by a cap and stops counting toward its IP key's cap: the
+ * upgrade pipeline (admission deadline, upgrades in admission per IP, refusal budgets) and the hard lifetime govern
+ * it from then on, until it is refused (`finished`) or becomes a session (`settle`). An idle
+ * flood from one IP therefore evicts only its own idle sockets, never a client that has started talking, and
+ * cannot evict anything once its request is in. Each pending socket also has a hard lifetime, so nothing
+ * (keep-alive, slow requests) keeps one pending forever.
  *
  * A socket counts from its TCP `connection` until it closes or `settle` hands it to a session. Entries are keyed by
  * the remote address and port, which a TLS socket shares with the TCP socket it wraps.
@@ -41,12 +51,15 @@ interface Entry {
 export class SocketGuard {
   /** Every pending socket, oldest first (Map keeps insertion order). */
   private readonly entries = new Map<string, Entry>();
-  /** The same entries per IP key, oldest first. */
+  /** The entries per IP key that are not `requested`. */
   private readonly perKey = new Map<string, Map<string, Entry>>();
 
   constructor(private readonly options: SocketGuardOptions) {}
 
-  /** Count a new TCP socket, evicting the oldest pending socket of a full cap. False only for an unusable socket. */
+  /**
+   * Count a new TCP socket, evicting the least advanced pending socket of a full cap. False when the socket was
+   * destroyed instead: unusable, or the total cap is full of sockets that have all delivered a request.
+   */
   admit(socket: Socket): boolean {
     const id = socketId(socket);
     if (id === undefined) {
@@ -57,14 +70,24 @@ export class SocketGuard {
     const key = this.options.exempt(ip) ? undefined : limitKey(ip);
     if (key !== undefined) {
       const same = this.perKey.get(key);
-      if (same && same.size >= this.options.maxPendingPerIp) this.evict(same.values().next().value!, "cap_ip");
+      // No entry in `same` is `requested`, so a victim always exists.
+      while (same && same.size >= this.options.maxPendingPerIp) this.evict(leastProgress(same.values())!, "cap_ip");
     }
-    if (this.entries.size >= this.options.maxPending) this.evict(this.entries.values().next().value!, "cap_total");
+    if (this.entries.size >= this.options.maxPending) {
+      const victim = leastProgress(this.entries.values());
+      if (!victim) {
+        // Every pending socket has its request in and is bounded by the upgrade pipeline: refuse the newcomer.
+        this.options.evicted("cap_total", ip);
+        socket.destroy();
+        return false;
+      }
+      this.evict(victim, "cap_total");
+    }
     const timer = setTimeout(() => {
       if (this.entries.get(id) === entry) this.evict(entry, "lifetime");
     }, this.options.lifetimeMs);
     timer.unref();
-    const entry: Entry = { id, key, ip, socket, timer };
+    const entry: Entry = { id, key, ip, socket, timer, state: "open" };
     this.entries.set(id, entry);
     if (key !== undefined) {
       let same = this.perKey.get(key);
@@ -80,10 +103,43 @@ export class SocketGuard {
     return true;
   }
 
+  /**
+   * A complete upgrade request arrived on this socket: caps no longer evict it, and it leaves its IP key's count, so
+   * the room it took goes back to sockets still arriving. The lifetime still applies.
+   */
+  requested(socket: { remoteAddress?: string; remotePort?: number }): void {
+    const entry = this.find(socket);
+    if (entry?.state !== "open") return;
+    entry.state = "requested";
+    this.leaveKey(entry);
+  }
+
+  /**
+   * The socket was refused or answered and only waits to close: it counts toward its IP key again and is the first
+   * a full cap evicts.
+   */
+  finished(socket: { remoteAddress?: string; remotePort?: number }): void {
+    const entry = this.find(socket);
+    if (!entry || entry.state === "finished") return;
+    const wasRequested = entry.state === "requested";
+    entry.state = "finished";
+    if (!wasRequested || entry.key === undefined) return;
+    let same = this.perKey.get(entry.key);
+    if (!same) {
+      same = new Map();
+      this.perKey.set(entry.key, same);
+    }
+    same.set(entry.id, entry);
+  }
+
+  private find(socket: { remoteAddress?: string; remotePort?: number }): Entry | undefined {
+    const id = socketId(socket);
+    return id === undefined ? undefined : this.entries.get(id);
+  }
+
   /** The socket became a session: session caps count it from now on, and its pending lifetime no longer applies. */
   settle(socket: { remoteAddress?: string; remotePort?: number }): void {
-    const id = socketId(socket);
-    const entry = id === undefined ? undefined : this.entries.get(id);
+    const entry = this.find(socket);
     if (entry) this.drop(entry);
   }
 
@@ -100,11 +156,31 @@ export class SocketGuard {
   private drop(entry: Entry): void {
     clearTimeout(entry.timer);
     this.entries.delete(entry.id);
+    this.leaveKey(entry);
+  }
+
+  private leaveKey(entry: Entry): void {
     if (entry.key === undefined) return;
     const same = this.perKey.get(entry.key);
     same?.delete(entry.id);
     if (same?.size === 0) this.perKey.delete(entry.key);
   }
+}
+
+/**
+ * The entry a full cap evicts: a finished one, else the oldest that has received no bytes, else the oldest that has
+ * received some but no complete request. Requested entries are never chosen; undefined when every entry is.
+ */
+function leastProgress(entries: Iterable<Entry>): Entry | undefined {
+  let idle: Entry | undefined;
+  let partial: Entry | undefined;
+  for (const entry of entries) {
+    if (entry.state === "finished") return entry;
+    if (entry.state === "requested") continue;
+    if (entry.socket.bytesRead === 0) idle ??= entry;
+    else partial ??= entry;
+  }
+  return idle ?? partial;
 }
 
 const socketId = (socket: { remoteAddress?: string; remotePort?: number }): string | undefined =>

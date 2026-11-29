@@ -121,8 +121,8 @@ src/http.ts          /health, /metrics (admin token), 404
 src/upgrade.ts       upgrade pipeline: path, auth, admission, refusal and admitted budgets, backoff, caps
 src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter,
                      OffenderTable: backoff per (IP, hub) for cut viewers
-src/sockets.ts       SocketGuard: sockets before a session on `listen`'s server: oldest evicted past the per-IP
-                     and total caps, hard lifetime
+src/sockets.ts       SocketGuard: sockets before a session on `listen`'s server: least advanced evicted past the
+                     per-IP and total caps, complete requests kept, hard lifetime
 src/security.ts      client IP behind trusted proxies (X-Forwarded-For read from the right), per-IP limit key
                      (IPv6 by /64), constant-time compare
 src/frames.ts        daemon socket binary framing
@@ -147,14 +147,19 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
 - One process, in-memory state. Restart drops connections; daemons and viewers reconnect with backoff. No limit
   depends on remembering a client from before a restart.
 - **Pre-admission model.** (a) A correct token always reaches admission, and checking it is cheap
-  (`tokenAdmission()`: one SHA-256 and a constant-time compare per configured token); the only exception is a
-  relay whose sessions and upgrades in flight already fill `maxConnections`. (b) Only refusals are rate-limited
+  (`tokenAdmission()`: one SHA-256 and a constant-time compare per configured token); the only exceptions are a
+  relay whose sessions and upgrades in flight already fill `maxConnections`, and an IP key that already has
+  `maxPendingSocketsPerIp` upgrades waiting on admission (only a slow custom Admission lets them pile up). (b) Only refusals are rate-limited
   before a session, in one bucket per IP key: spending it changes a refusal's answer to 4008 and then HTTP 429,
   never whether a token is checked. (c) Every upgrade that passes admission spends a budget per (IP key, token),
   whether a later step (backoff, a cap, the hub id) refuses it or not. (d) A socket that has not become a session
   is destroyed `headersTimeoutMs + registerTimeoutMs` after it connected, and HTTP responses close their socket.
-  (e) A full per-IP pending cap evicts that IP's oldest pending socket, and a full total cap the oldest anywhere,
-  so a newcomer that sends its upgrade at once always gets its chance.
+  (e) A full per-IP pending cap evicts that IP's least advanced pending socket, and a full total cap the least
+  advanced anywhere: sockets already refused or answered first, then sockets that have received no byte (oldest first), then the oldest that has received
+  part of a request or TLS handshake (counted on the raw TCP socket). A socket whose HTTP request is complete is
+  never evicted by a cap and leaves its IP key's count; (a) to (d) bound it from there. A total cap full of such
+  sockets refuses the newcomer. So an idle flood cannot evict a client that sends its upgrade (or ClientHello) at
+  once, however slow its link; SECURITY.md states what a byte-sending flood can still do.
 - Strict readings of the contract (none change it):
   - `public_url` must be a bare ws(s) origin: no path, query, fragment, credentials or trailing dot. Refused at startup.
   - Refusals happen after the WebSocket upgrade so browsers see the close code: 4001, 4003, 4004, 4008 (with its
@@ -166,8 +171,8 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     admission got is aborted.
   - Sockets that have not reached a session (a request still arriving, a TLS handshake, an upgrade in admission, a
     refused socket reading its close frame) are capped on the server `listen` creates: 16 per IP key and 512 in all
-    (`maxPendingSocketsPerIp`, `maxPendingSockets`). A new socket past either cap evicts the oldest pending socket
-    of its IP key (or, for the total, of the server); trusted proxies count only toward the total. Headers (and a
+    (`maxPendingSocketsPerIp`, `maxPendingSockets`). A new socket past either cap evicts the least advanced pending
+    socket of its IP key (or, for the total, of the server), as (e) says; trusted proxies count only toward the total. Headers (and a
     TLS handshake) must arrive within `headersTimeoutMs` (10 s), a request within twice that (Node checks both once
     a second), every HTTP response carries `Connection: close`, and a socket still pending
     `headersTimeoutMs + registerTimeoutMs` (20 s) after it connected is destroyed. The server holds at most

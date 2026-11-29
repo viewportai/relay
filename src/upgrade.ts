@@ -71,6 +71,11 @@ interface UpgradeHost {
   overMemory?(): boolean;
   /** This upgrade was refused: it no longer counts as in flight. */
   refused?(): void;
+  /**
+   * Upgrades waiting on admission per IP key. At most `maxPendingSocketsPerIp` from one key at once: past it the
+   * upgrade is refused (4008) before admission, so a slow admission cannot be filled from one IP.
+   */
+  admitting?: Map<string, number>;
   ipCount(ip: string): number;
   hubViewerCount(hub: string): number;
   count(metric: string, labels?: Record<string, string>): void;
@@ -197,6 +202,13 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
     return fail("cap_total", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
   }
 
+  // A slow Admission holds each upgrade until it answers: bound how many one IP key may have waiting at once.
+  const admitting = host.admitting;
+  if (admitting && (admitting.get(key) ?? 0) >= host.limits.maxPendingSocketsPerIp) {
+    return fail("cap_admission", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  }
+  admitting?.set(key, (admitting.get(key) ?? 0) + 1);
+
   // Admission gets registerTimeoutMs to answer; past it the socket is refused with 1011 and its signal aborts.
   // Every upgrade that gets here is checked: tokenAdmission costs one SHA-256 and a constant-time compare per token.
   let decision: AdmissionResult;
@@ -230,6 +242,11 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
     return fail(timeout ? "admission_timeout" : "admission_error", CLOSE.internalError);
   } finally {
     clearTimeout(timer);
+    if (admitting) {
+      const left = (admitting.get(key) ?? 1) - 1;
+      if (left <= 0) admitting.delete(key);
+      else admitting.set(key, left);
+    }
   }
   if (socket.destroyed) return;
   if (!decision.ok) {

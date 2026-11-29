@@ -24,11 +24,17 @@ export interface RelayLimits {
   maxConnectionsPerIp: number;
   /**
    * Sockets connected but not yet a session (a request still arriving, a TLS handshake, an upgrade in admission),
-   * across the server. Past it new sockets are destroyed at once. The server holds at most `maxConnections` plus
-   * this many sockets. Only enforced when the relay owns the server (`listen`).
+   * across the server. Past it the least advanced pending socket is evicted (refused or answered sockets, then ones
+   * that sent nothing, then the oldest partial request or TLS handshake); a complete upgrade request is never
+   * evicted. The server holds at most `maxConnections` plus this many sockets. Only enforced when the relay owns the
+   * server (`listen`).
    */
   maxPendingSockets: number;
-  /** The same, per IP (an IPv6 /64). Trusted proxies are exempt here and count only toward `maxPendingSockets`. */
+  /**
+   * The same, per IP (an IPv6 /64), not counting sockets whose upgrade request is complete. Trusted proxies are exempt
+   * here and count only toward `maxPendingSockets`. Also the most upgrades one IP may have waiting on admission at
+   * once (on any server); past it they are refused 4008 before admission.
+   */
   maxPendingSocketsPerIp: number;
   /**
    * How long a socket may take to send its request headers (and a TLS socket its handshake) before it is closed.
