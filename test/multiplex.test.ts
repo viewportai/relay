@@ -22,7 +22,7 @@ describe("multiplexing (wire 6.1)", () => {
     expect(openA.conn).not.toBe(openB.conn);
     expect(openA.ipHash).toMatch(/^[0-9a-f]{64}$/);
     expect(openA.ipHash).toBe(openB.ipHash); // same IP, same hub
-    expect(openA.ipHash).not.toContain("127");
+    expect(openA.ipHash).not.toContain("127.0.0.1"); // the raw address never leaks (a hex hash can contain "127" by chance)
 
     a.send(Buffer.from("from a"));
     b.send(Buffer.from("from b"));
