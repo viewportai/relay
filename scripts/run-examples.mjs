@@ -1,5 +1,5 @@
 // `make examples`: run every examples/ts/<name>/main.ts end to end, one process each, with Node's type stripping
-// against the built package (`make build` first; the package resolves itself by name). No tokens or keys from the
+// against the built package (build dist/ first; the package resolves itself by name). No tokens or keys from the
 // environment reach the examples. Fails on a non-zero exit or a run longer than the timeout.
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync } from "node:fs";
@@ -11,7 +11,7 @@ const env = { ...process.env };
 for (const key of Object.keys(env)) if (/API_KEY|TOKEN|SECRET/i.test(key)) delete env[key];
 
 if (!existsSync(join(root, "dist", "index.js"))) {
-  console.error("examples: dist/ is missing; run `make build` first");
+  console.error("examples: dist/ is missing; build it first with `corepack pnpm exec tsup` (or `make build`)");
   process.exit(1);
 }
 const names = readdirSync(dir, { withFileTypes: true })

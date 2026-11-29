@@ -40,8 +40,9 @@ stats    {"hubs":1,"daemons":1,"pendingDaemons":0,"viewers":1,"connections":2}
 
 ## Install
 
-Not yet on npm or as a container image; the first release lands December 11, 2026. Until then,
-install from source (Node 22 or newer; the Makefile runs pnpm through corepack, which ships with Node):
+Packages are not on npm yet; install from source:
+
+Node 22 or newer (22.6 or newer to run the examples); the Makefile runs pnpm through corepack, which ships with Node.
 
 ```bash
 git clone https://github.com/viewportai/relay.git && cd relay
@@ -54,10 +55,14 @@ it has not been built and verified yet.
 
 ## Getting started in 5 minutes
 
+Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs the daemon repo.
+
 1. Start a relay on loopback. The token admits daemons and viewers; it must be at least 16 RFC 7230 token characters.
+   Leave it running; Ctrl-C stops it.
 
    ```bash
-   node dist/bin.js --token "$(openssl rand -hex 32)"
+   export TOKEN=$(openssl rand -hex 32)
+   node dist/bin.js --token "$TOKEN"
    ```
 
    ```text
@@ -74,23 +79,30 @@ it has not been built and verified yet.
 3. Run the examples. Each starts its own relay in process, so none needs the one above or any key:
 
    ```bash
-   make examples
+   make examples                                                     # all of them, typechecked first
+   node --experimental-strip-types examples/ts/route-bytes/main.ts   # or one, against dist/
    ```
 
-4. Connect a real daemon. In [Viewport Daemon](https://github.com/viewportai/daemon), `connectRelay` registers a
-   daemon's hub on a relay. Its `examples/ts/pair-relay` example pairs a viewer and streams a session through an
-   in-process relay stand-in; to use the relay from step 1, pass its URL and token instead:
+   Node prints a one-line `ExperimentalWarning` about type stripping for a single run; it is safe to ignore.
 
-   ```ts
-   const link = await connectRelay(server, { url: "ws://127.0.0.1:7072", token, sharedToken: true });
+4. Optional, needs the daemon repo: connect a real daemon. In [Viewport Daemon](https://github.com/viewportai/daemon),
+   `connectRelay` registers a daemon's hub on a relay. Its `pair-relay` example pairs a viewer and streams a
+   session through a relay; by default it uses an in-process stand-in, and with these two variables set it uses the
+   relay from step 1 instead (one token for both roles, so it may go in pair links):
+
+   ```bash
+   git clone https://github.com/viewportai/daemon.git && cd daemon
+   corepack pnpm install && corepack pnpm exec tsup
+   VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 VIEWPORT_RELAY_TOKEN="$TOKEN" \
+     corepack pnpm exec tsx examples/ts/pair-relay/main.ts
    ```
 
-   `sharedToken: true` says one token admits both roles, so it may go in pair links. With separate tokens, start
-   the relay with `--daemon-token` and `--viewer-token` and pass `viewerToken` to `connectRelay` instead.
+   The relay from step 1 logs the daemon's hub coming online. With separate tokens, start the relay with
+   `--daemon-token` and `--viewer-token` and pass `viewerToken` to `connectRelay` instead.
 
 To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://relay.example`, no path): its origin
 binds every registration proof ([`listen-modes`](examples/ts/listen-modes/main.ts) shows the same from the
-API). Every flag has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
+API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
 
 ## Use cases
 
@@ -109,8 +121,9 @@ API). Every flag has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.j
 ## Security model
 
 - **The relay sees metadata, never plaintext.** It sees hub ids, client IPs, which hub each viewer attaches to,
-  connection counts, message sizes and timing. Channel bodies are Noise messages between the viewer's key and the
-  daemon's key; the relay never parses them. It passes daemons an `ip_hash` (HMAC with a per-process salt, per
+  connection counts, message sizes and timing, the `name` a daemon sends at registration (up to 128 characters),
+  and the reason text a daemon puts on each channel close, which the relay passes to the viewer. Channel bodies are
+  Noise messages between the viewer's key and the daemon's key; the relay never parses them. It passes daemons an `ip_hash` (HMAC with a per-process salt, per
   hub) rather than the viewer's IP. Hiding metadata from the relay operator is out of scope for v1.
 - **A daemon owns its hub by proof.** Each registration proves the daemon's X25519 key through an HKDF-derived
   proof bound to this relay's origin, so a token holder cannot take another daemon's hub and a relay cannot replay
@@ -124,8 +137,8 @@ API). Every flag has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.j
   buffer is accounted per viewer: the viewer holding the largest share over its fair share is cut (4013), never
   the daemon for a viewer's traffic. Past twice the budget, viewer traffic is held back; past four times (only
   possible when one message exceeds twice the budget), or without draining at least `min(64 KiB, budget / 4)` in
-  10 s, the daemon socket is closed. Drain progress is
-  measured through a 64 KiB write window, so it shows on TCP and TLS alike. A viewer cut for not reading backs off
+  10 s, the daemon socket is closed. Drain progress is measured through a 64 KiB write window, so it shows on TCP
+  and TLS alike. A viewer cut for not reading backs off
   per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
 - **Known limits.** State is in memory in one process: a restart drops every connection and clients reconnect.
   The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
@@ -150,19 +163,19 @@ copy, which is the source; `make check` diffs them when both repos sit side by s
 | context | Progressive skill and context loading | Not used |
 | daemon | Runs and supervises coding agents on your machines | `connectRelay` and the viewer client are tested against this relay's build (`test/relay/real-relay.test.ts` in the daemon repo, run when both checkouts sit side by side) |
 | relay | This repo | |
-| console | Local control plane and dashboard | Pairs daemons through a relay using the daemon's client; tested against the daemon's in-process relay, not this build |
+| console | Local control plane and dashboard | Not directly integrated: the Console reaches relays through the daemon's client |
 
 ## Docs
 
-- [docs.getviewport.com/relay](https://docs.getviewport.com/relay) and [docs.getviewport.com](https://docs.getviewport.com)
 - [Wire contract, section 6](docs/reference/wire-protocol.mdx): registration, viewer side, auth and limits, close codes
 - [DESIGN.md](DESIGN.md): API, module map, decisions and the registration proof vector
+- [docs.getviewport.com/relay](https://docs.getviewport.com/relay): being updated for this release; some pages still
+  describe the older Redis-backed relay, so the in-repo docs above win where they differ
 
 ## Background
 
-Viewport started in early 2026. These packages are the v0.1 rebuild: a set of small, composable primitives for
-building agents that act, distilled from patterns the author built while leading an agent platform. They are
-designed to work alone or together.
+I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
+shaped by what I learned leading an agent platform in production.
 
 ## Status
 

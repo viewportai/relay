@@ -18,15 +18,15 @@ to apply biome's formatting.
 
 ## Examples
 
-Every `examples/ts/<name>/main.ts` runs with no keys or network beyond loopback. `make examples` typechecks them
-against `src/` and runs each one against the built `dist/` (run `make build` first when running it alone). To run
-one by hand:
+Every `examples/ts/<name>/main.ts` runs with no keys and no traffic beyond loopback. `make examples` typechecks them
+against `src/` and runs each one against the built `dist/` (build it first with `corepack pnpm exec tsup` or
+`make build` when running it alone). To run one by hand (Node 22.6 or newer):
 
 ```sh
 node --experimental-strip-types examples/ts/route-bytes/main.ts
 ```
 
-A README fenced block whose info string is `ts example=<name>#<region>` must equal that `// #region` of the
+A README or DESIGN fenced block whose info string is `ts example=<name>#<region>` must equal that `// #region` of the
 example; `make docs` checks it, so the README never shows code that does not run.
 
 ## The wire contract

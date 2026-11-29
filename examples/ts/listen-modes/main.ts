@@ -1,6 +1,7 @@
 /**
  * listen-modes: where the relay may listen. Off loopback (a server behind a TLS terminator) it needs `publicUrl`,
- * the URL daemons dial, because that origin binds every registration proof; without it `listen` refuses to start.
+ * the URL daemons dial, because that origin binds every registration proof; without it `listen` refuses before
+ * binding anything. The configured relay below listens on loopback only, so running the example exposes no port.
  * On loopback `openAdmission()` admits anyone, for local development only.
  */
 import assert from "node:assert/strict";
@@ -22,7 +23,8 @@ const relay = createRelay({
   admission: tokenAdmission({ token }), // the default, tokenAdmission(), reads VIEWPORT_RELAY_TOKEN
   publicUrl: "wss://relay.example", // what daemons dial; required off loopback
 });
-const { port, origin } = await relay.listen({ port: 0, host: "0.0.0.0" }); // port 7072 in production
+// In production: listen({ port: 7072, host: "0.0.0.0" }). Here loopback, so the example opens no public port.
+const { port, origin } = await relay.listen({ port: 0, host: "127.0.0.1" });
 // #endregion
 
 // The TLS terminator's hop: the daemon reaches the relay directly but proves its key for the public origin.

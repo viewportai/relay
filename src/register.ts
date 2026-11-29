@@ -162,7 +162,7 @@ export function verifyRegister(challenge: Challenge, message: unknown, origin: s
   const m = message as Record<string, unknown>;
   if (m.type !== "register") return { ok: false, reason: "malformed" };
   const name = m.name;
-  if (name !== undefined && (typeof name !== "string" || name.length > MAX_NAME_CHARS)) {
+  if (name !== undefined && (typeof name !== "string" || [...name].length > MAX_NAME_CHARS)) {
     return { ok: false, reason: "malformed" };
   }
   const daemonKey = decodeB64Url(m.daemon_key_b64, KEY_BYTES);

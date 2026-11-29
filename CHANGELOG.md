@@ -32,7 +32,8 @@ Nothing here is published yet.
   overrides, JSON logs on stderr that never include tokens. Refuses to start without a token unless `--open` on
   loopback.
 - `@viewportai/relay/testing`: `testRelay()`, plus fake daemons and viewers that speak wire 6, for testing clients.
-- Four keyless examples (`route-bytes`, `separate-tokens`, `embed-server`, `test-helpers`) run in `make check`.
+- Five keyless examples (`route-bytes`, `separate-tokens`, `embed-server`, `test-helpers`, `listen-modes`) run in
+  `make check`.
 - A fixed registration proof vector (RFC 7748 keys), pinned in tests and in DESIGN.md.
 
 ### Removed

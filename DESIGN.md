@@ -26,7 +26,8 @@ const relay = createRelay({
   admission: tokenAdmission({ token }), // the default, tokenAdmission(), reads VIEWPORT_RELAY_TOKEN
   publicUrl: "wss://relay.example", // what daemons dial; required off loopback
 });
-const { port, origin } = await relay.listen({ port: 0, host: "0.0.0.0" }); // port 7072 in production
+// In production: listen({ port: 7072, host: "0.0.0.0" }). Here loopback, so the example opens no public port.
+const { port, origin } = await relay.listen({ port: 0, host: "127.0.0.1" });
 ```
 
 Separate token lists per role ([`separate-tokens`](examples/ts/separate-tokens/main.ts)):
@@ -195,7 +196,7 @@ Bob = relay ephemeral). All hex.
 - [x] Limits and backpressure: caps, upgrade rate, per-viewer accounting, daemon socket hard cap, drain-rate
       shedding on TCP and TLS, backoff per (IP, hub)
 - [x] `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer
-- [x] Tests: 119 in 9 files; coverage 96.7% statements, 93.8% branches. The daemon's `connectRelay` and viewer
+- [x] Tests: 120 in 9 files; coverage 96.7% statements, 93.9% branches. The daemon's `connectRelay` and viewer
       client pass against this build (`test/relay/real-relay.test.ts` in the daemon repo, side by side, not in CI)
 - [x] Examples: 5, keyless, run by `make examples`; `make docs` keeps README and DESIGN fences equal to example regions
 - [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22 and 24 (actions not yet pinned
