@@ -8,7 +8,7 @@ encrypted traffic it cannot read. For anyone running agents on machines they wan
 ## What it does
 
 Daemons dial out and register a hub with a key proof; viewers attach by hub id; the relay forwards opaque bytes
-between them. From [`examples/ts/route-bytes`](examples/ts/route-bytes/main.ts) (the daemon and viewer are the
+between them. From [`examples/ts/route-bytes`](https://github.com/viewportai/relay/blob/main/examples/ts/route-bytes/main.ts) (the daemon and viewer are the
 test fakes from `@viewportai/relay/testing`):
 
 ```ts example=route-bytes#readme
@@ -42,7 +42,14 @@ stats    {"hubs":1,"daemons":1,"pendingDaemons":0,"viewers":1,"connections":2}
 
 ## Install
 
-Packages are not on npm yet; install from source:
+Install from npm (Node 22 or later):
+
+```bash
+npm install -g @viewportai/relay        # the CLI: viewport-relay (pnpm add -g works too)
+viewport-relay --help
+```
+
+### From source
 
 Building from source needs a Node release in the pinned tsup's range, `^22.18.0 || ^24.11.0 || >=26.0.0` (Node 22.18
 or later on 22, 24.11 or later on 24, or 26 and later; 23 and 25 are outside it). Node 25 removed corepack, so on
@@ -55,13 +62,13 @@ make setup                        # corepack pnpm install
 corepack pnpm exec tsup           # builds dist/, including the viewport-relay CLI at dist/bin.js
 ```
 
-A [`Dockerfile`](Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`). It
+A [`Dockerfile`](https://github.com/viewportai/relay/tree/main/Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`). It
 is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`: built in CI (build-only, no push)
 at `e3bb4f8`, GitHub run 46287672525; nothing builds it on push, and the container's runtime and healthcheck are not verified.
 
 ## Getting started in 5 minutes
 
-Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs the daemon repo.
+Steps 1 to 3 need only this repo, built from source as above. Step 4 is optional and needs the daemon repo.
 
 1. Start a relay on loopback. The token admits daemons and viewers; it must be at least 16 RFC 7230 token characters
    and look random: the relay refuses a token with fewer distinct characters than min(8, length / 4), one whose
@@ -70,7 +77,7 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
 
    ```bash
    export VIEWPORT_RELAY_TOKEN=$(openssl rand -hex 32)
-   node dist/bin.js
+   node dist/bin.js        # from npm: viewport-relay
    ```
 
    The relay reads the token from `VIEWPORT_RELAY_TOKEN`. `--token` works too, but anyone on the machine can read
@@ -151,7 +158,7 @@ Without `--public-url`, the origin daemons must prove for is the listen address 
 (4010). Use the default `127.0.0.1`, or set `--public-url`; the relay warns at startup when the host is a name.
 
 To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://relay.example`, no path): its origin
-binds every registration proof ([`listen-modes`](examples/ts/listen-modes/main.ts) shows the same from the
+binds every registration proof ([`listen-modes`](https://github.com/viewportai/relay/blob/main/examples/ts/listen-modes/main.ts) shows the same from the
 API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
 
 Behind a reverse proxy or load balancer, pass its address to `--trusted-proxy` (IPs or CIDRs), and have it set
@@ -163,21 +170,21 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
 ## Use cases
 
 - **Reach daemons behind NAT.** Daemons only dial out, so a machine with no open port is reachable through one
-  relay you run. [`route-bytes`](examples/ts/route-bytes/main.ts)
+  relay you run. [`route-bytes`](https://github.com/viewportai/relay/blob/main/examples/ts/route-bytes/main.ts)
 - **Separate operator credentials.** Give daemons and viewers different token lists; a viewer token cannot
   register a hub, and browsers pass the token as a WebSocket subprotocol.
-  [`separate-tokens`](examples/ts/separate-tokens/main.ts)
+  [`separate-tokens`](https://github.com/viewportai/relay/blob/main/examples/ts/separate-tokens/main.ts)
 - **Mount it on a server you already run.** `handleUpgrade` and `handleRequest` attach to any Node HTTP server
   behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token. The relay's
   caps then only see sockets that reach the upgrade: set your server's header, request and TLS handshake timeouts
-  and `maxConnections`, and cap sockets per IP yourself ([SECURITY.md](SECURITY.md#known-limits-in-010)). If that
+  and `maxConnections`, and cap sockets per IP yourself ([SECURITY.md](https://github.com/viewportai/relay/blob/main/SECURITY.md#known-limits-in-010)). If that
   server sits behind a proxy, list it in `trustedProxies`, or per-IP limits apply to the proxy's address and so to
   everyone at once. `handleUpgrade` takes over every upgrade it is given (it answers 404 for paths that are not
   the relay's), so route by path first if your server has WebSocket endpoints of its own: pass only `/v1/daemon`
-  and `/v1/viewer` to it. [`embed-server`](examples/ts/embed-server/main.ts)
+  and `/v1/viewer` to it. [`embed-server`](https://github.com/viewportai/relay/blob/main/examples/ts/embed-server/main.ts)
 - **Test your own daemon or viewer client.** `testRelay()` runs a real relay on loopback with fake daemons and
   viewers that speak the wire contract, including hub replacement on reconnect.
-  [`test-helpers`](examples/ts/test-helpers/main.ts)
+  [`test-helpers`](https://github.com/viewportai/relay/blob/main/examples/ts/test-helpers/main.ts)
 
 ## Security model
 
@@ -188,7 +195,7 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
   hub, of the IPv4 address or the IPv6 /64) rather than the viewer's IP. Hiding metadata from the relay operator is out of scope for v1.
 - **A daemon owns its hub by proof.** Each registration proves the daemon's X25519 key through an HKDF-derived
   proof bound to this relay's origin, so a token holder cannot take another daemon's hub and a relay cannot replay
-  a daemon's answer elsewhere. The proof vector is pinned in `test/register.test.ts` and in [DESIGN.md](DESIGN.md).
+  a daemon's answer elsewhere. The proof vector is pinned in `test/register.test.ts` and in [DESIGN.md](https://github.com/viewportai/relay/blob/main/DESIGN.md).
 - **Relay tokens are operator credentials, not daemon access.** They decide who may use the relay. Pairing and
   every request go through the daemon's key, so a malicious relay or token holder can deny service but cannot read
   a channel or pair with a daemon.
@@ -228,23 +235,23 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
     cost in memory, so a flood of tiny messages is counted at what it costs. A daemon socket holds at most 16,384
     frames (held back past 8,192) and a viewer socket at most 16,384 messages. Empty data messages are dropped. The
     process needs about twice `maxRelayBufferedBytes` plus 75 KiB per session
-    ([SECURITY.md](SECURITY.md#known-limits-in-010)).
+    ([SECURITY.md](https://github.com/viewportai/relay/blob/main/SECURITY.md#known-limits-in-010)).
   - A viewer cut for not reading backs off per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
 - **Known limits.** The per-IP caps do not bound a holder of an IPv6 /48 or a distributed flood. A process on the
   daemon's own host shares its IP: idle sockets from it cannot evict a daemon that has started talking, but one that
   sends a byte on each of more than 16 sockets per round trip can evict a TLS daemon mid-handshake for as long as
   it keeps that up. Token holders can deny service, `--open` must never sit behind a proxy, and a plain `ws://`
   public URL sends tokens in cleartext.
-  The full list is in [SECURITY.md](SECURITY.md#known-limits-in-010); operational limits (in-memory state, the vendored
-  contract, the unverified container) are in [CHANGELOG.md](CHANGELOG.md#known-limits-in-010).
+  The full list is in [SECURITY.md](https://github.com/viewportai/relay/blob/main/SECURITY.md#known-limits-in-010); operational limits (in-memory state, the vendored
+  contract, the unverified container) are in [CHANGELOG.md](https://github.com/viewportai/relay/blob/main/CHANGELOG.md#known-limits-in-010).
 
-Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
+Report vulnerabilities privately: see [SECURITY.md](https://github.com/viewportai/relay/blob/main/SECURITY.md).
 
 ## How it fits with Viewport
 
 The relay is the only network service in the collection, and it is optional: a viewer can also reach a daemon
 directly. It implements section 6 of the wire contract
-([`docs/reference/wire-protocol.mdx`](docs/reference/wire-protocol.mdx)), kept byte-identical to the daemon's
+([`docs/reference/wire-protocol.mdx`](https://github.com/viewportai/relay/blob/main/docs/reference/wire-protocol.mdx)), kept byte-identical to the daemon's
 copy, which is the source. `make check` compares it with `spec/vendor/daemon-wire.md`, the daemon's copy vendored
 with the commit it came from (offline, also in CI), and diffs it with `../daemon` when both repos sit side by side.
 
@@ -260,8 +267,8 @@ with the commit it came from (offline, also in CI), and diffs it with `../daemon
 
 ## Docs
 
-- [Wire contract, section 6](docs/reference/wire-protocol.mdx): registration, viewer side, auth and limits, close codes
-- [DESIGN.md](DESIGN.md): API, module map, decisions and the registration proof vector
+- [Wire contract, section 6](https://github.com/viewportai/relay/blob/main/docs/reference/wire-protocol.mdx): registration, viewer side, auth and limits, close codes
+- [DESIGN.md](https://github.com/viewportai/relay/blob/main/DESIGN.md): API, module map, decisions and the registration proof vector
 - [docs.getviewport.com/relay](https://docs.getviewport.com/relay): being updated for this release; some pages still
   describe the older Redis-backed relay, so the in-repo docs above win where they differ
 
@@ -272,7 +279,7 @@ shaped by what I learned leading an agent platform in production.
 
 ## Status
 
-v0.1, unreleased.
+v0.1, released as `@viewportai/relay` 0.1.0.
 
 | Area | Status |
 |---|---|
@@ -285,8 +292,8 @@ v0.1, unreleased.
 | Adversarial security review of the limits | In review |
 | Container image (manual build-only workflow, last run green; runtime and healthcheck not verified) | Planned |
 | Multi-instance relays behind a shared backplane | Planned |
-| npm release | Planned |
+| npm release (0.1.0) | Built |
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+Apache-2.0. See [LICENSE](https://github.com/viewportai/relay/tree/main/LICENSE).
