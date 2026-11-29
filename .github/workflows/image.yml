@@ -1,23 +1,15 @@
 name: Relay Image
 
-# Publishing is on hold until the owner approves a release.
-# This workflow only runs on an explicit manual trigger, and even then it
-# builds the image without pushing unless the operator sets push=true.
+# Build only. Publishing is on hold until the owner approves a release: there is no push job and no
+# packages: write anywhere in this workflow. Add a push job (with packages: write on that job alone) at release.
 on:
   workflow_dispatch:
-    inputs:
-      push:
-        description: "Push the built image to GHCR (requires owner approval)"
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
-  # Without push: build only, with read-only permissions.
   build:
-    if: ${{ !inputs.push }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,37 +19,3 @@ jobs:
           context: .
           file: ./Dockerfile
           push: false
-
-  # Only this job can write packages, and it runs only when push=true.
-  push:
-    if: ${{ inputs.push }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: docker/setup-buildx-action@v3
-
-      - uses: docker/metadata-action@v5
-        id: meta
-        with:
-          images: ghcr.io/${{ github.repository }}
-          tags: |
-            type=sha
-
-      - name: Log in to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}

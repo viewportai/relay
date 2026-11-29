@@ -23,7 +23,11 @@ const relay = createRelay({
   publicUrl: `ws://127.0.0.1:${port}`, // e.g. wss://relay.example behind your TLS terminator
   adminToken,
 });
-server.on("upgrade", (req, socket, head) => relay.handleUpgrade(req, socket, head));
+// handleUpgrade takes over every upgrade it is given (404 for paths that are not the relay's): route by path first.
+server.on("upgrade", (req, socket, head) => {
+  if (req.url?.startsWith("/v1/daemon") || req.url?.startsWith("/v1/viewer")) relay.handleUpgrade(req, socket, head);
+  else socket.destroy(); // or hand it to your own WebSocket server
+});
 server.on("request", (req, res) => {
   if (req.url === "/app") return void res.end("your own route\n");
   relay.handleRequest(req, res); // /health, /metrics, 404

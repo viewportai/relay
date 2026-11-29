@@ -16,7 +16,7 @@ node dist/bin.js --token "$TOKEN"     # from source; listens on 127.0.0.1:7072; 
 ```
 
 After the first release the same CLI ships as `npx @viewportai/relay` and as a container image built from the
-`Dockerfile` (not built or verified yet).
+`Dockerfile`, which builds in CI (build-only); the container's runtime and healthcheck are not verified.
 
 The snippets below are regions of the examples that `make examples` runs; `make docs` keeps them identical.
 Off loopback, `publicUrl` is required ([`listen-modes`](examples/ts/listen-modes/main.ts)):
@@ -171,7 +171,11 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     and terminated at once (the close frame would only queue behind what they hold) until the total is under it,
     and upgrades are refused with 4008 meanwhile. A daemon socket can be the largest holder: one token holder with
     many hubs and viewers that never read cannot grow the relay past the budget. `/metrics` reports
-    `relay_buffered_bytes` and `relay_buffered_bytes_budget`.
+    `relay_buffered_bytes` and `relay_buffered_bytes_budget`. Not counted: ws's buffer for a message still arriving
+    in fragments, up to `maxMessageBytes` per socket (bounded by the connection caps).
+  - `pingIntervalMs` is at most 30 s: a daemon treats 75 s of silence as a dead link, so two pings must fit inside
+    it with room for one to be late. A peer whose pong is late but whose backlog drained since the last heartbeat
+    counts as alive: the ping waits behind that backlog, and wire 6.3 cuts a reading peer only past its budget.
   - The daemon socket is shared by every viewer of its hub, so its buffer is accounted per viewer. Over budget, the
     viewer whose unflushed frames hold the largest share is cut with 4013, but only past its fair share (the budget
     split across the hub's viewers, never under two maximum frames). Bytes of viewers that left, were cut, or whose
@@ -221,13 +225,14 @@ Bob = relay ephemeral). All hex.
 - [x] Limits and backpressure: caps, upgrade rate, per-viewer accounting, daemon socket hard cap, drain-rate
       shedding on TCP and TLS, backoff per (IP, hub)
 - [x] `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer
-- [x] Tests: 120 in 9 files; coverage 96.7% statements, 93.9% branches. The daemon's `connectRelay` and viewer
+- [x] Tests and coverage (thresholds 90% lines, 85% branches): see CI. The daemon's `connectRelay` and viewer
       client pass against this build (`test/relay/real-relay.test.ts` in the daemon repo, side by side, not in CI)
 - [x] Examples: 5, keyless, run by `make examples`; `make docs` keeps README and DESIGN fences equal to example regions
-- [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22 and 24, the examples against
+- [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22, 24 and 26, the examples against
       `dist/` on Node 22.0.0 (the runtime minimum), and the wire contract against the daemon's, vendored at a named commit
-      (actions not yet pinned by SHA); `image.yml` manual only, push off by default
+      (actions not yet pinned by SHA); `image.yml` manual only and build-only until release
 - [x] Repo hygiene: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, CHANGELOG, issue and PR templates
-- [ ] Dockerfile builds and runs (moved to pnpm, never built)
+- [x] Dockerfile builds in CI (build-only)
+- [ ] Container runtime and healthcheck verified
 - [ ] Adversarial security review of the limits signed off as clean
 - [ ] docs.getviewport.com/relay pages checked against this build (some still describe the hosted-era Redis backplane)

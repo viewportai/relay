@@ -52,8 +52,8 @@ make setup                        # corepack pnpm install
 corepack pnpm exec tsup           # builds dist/, including the viewport-relay CLI at dist/bin.js
 ```
 
-A [`Dockerfile`](Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`), but
-it has not been built and verified yet.
+A [`Dockerfile`](Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`). It
+builds in CI (build-only); the container's runtime and healthcheck are not verified.
 
 ## Getting started in 5 minutes
 
@@ -134,7 +134,9 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
 - **Mount it on a server you already run.** `handleUpgrade` and `handleRequest` attach to any Node HTTP server
   behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token. If that
   server sits behind a proxy, list it in `trustedProxies`, or per-IP limits apply to the proxy's address and so to
-  everyone at once. [`embed-server`](examples/ts/embed-server/main.ts)
+  everyone at once. `handleUpgrade` takes over every upgrade it is given (it answers 404 for paths that are not
+  the relay's), so route by path first if your server has WebSocket endpoints of its own: pass only `/v1/daemon`
+  and `/v1/viewer` to it. [`embed-server`](examples/ts/embed-server/main.ts)
 - **Test your own daemon or viewer client.** `testRelay()` runs a real relay on loopback with fake daemons and
   viewers that speak the wire contract, including hub replacement on reconnect.
   [`test-helpers`](examples/ts/test-helpers/main.ts)
@@ -172,7 +174,11 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
   unread bytes pass its fair share is cut (4013), not paused: viewers must keep their traffic small. Viewers waiting
   on an offline hub hold a slot of `maxViewersPerHub` until they leave; there is no timeout for them. The vendored
   wire contract (`spec/vendor/daemon-wire.md`) only proves the relay's copy matches a daemon commit; re-vendor and
-  point the check at the public daemon once it is published.
+  point the check at the public daemon once it is published. One holder of an IPv6 /48 has 65,536 /64 keys, so the
+  per-IP caps and backoff do not bound a viewer-token holder with one prefix; the real bounds are the global caps
+  (connections, viewers per hub) and the relay-wide buffer budget. That budget counts each socket's send buffers
+  and held messages, not ws's buffer for a message still arriving in fragments (up to `maxMessageBytes` per
+  socket).
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
@@ -219,7 +225,7 @@ v0.1, unreleased.
 | `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer | Built |
 | Examples (5, run in `make check`) | Built |
 | Adversarial security review of the limits | In review |
-| Container image (Dockerfile present, unverified) | Planned |
+| Container image (builds in CI, build-only; runtime and healthcheck not verified) | Planned |
 | Multi-instance relays behind a shared backplane | Planned |
 | npm release | Planned |
 
