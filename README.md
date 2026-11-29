@@ -1,5 +1,7 @@
 # Viewport Relay
 
+> Preview: v0.1.0 is a preview release. The wire contract may change in 0.1.x; see Known limits.
+
 A self-hosted WebSocket relay that lets viewers reach Viewport daemons on other machines, routing end-to-end
 encrypted traffic it cannot read. For anyone running agents on machines they want to watch and drive from elsewhere.
 
@@ -54,9 +56,8 @@ corepack pnpm exec tsup           # builds dist/, including the viewport-relay C
 ```
 
 A [`Dockerfile`](Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`). It
-is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`, last run green at `1fe361c` (the
-`Dockerfile`, `package.json` and lockfile have not changed since); nothing builds it on push, and the container's
-runtime and healthcheck are not verified.
+is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`: built in CI (build-only, no push)
+at `e3bb4f8`, GitHub run 46287672525; nothing builds it on push, and the container's runtime and healthcheck are not verified.
 
 ## Getting started in 5 minutes
 
@@ -169,7 +170,7 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
 - **Mount it on a server you already run.** `handleUpgrade` and `handleRequest` attach to any Node HTTP server
   behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token. The relay's
   caps then only see sockets that reach the upgrade: set your server's header, request and TLS handshake timeouts
-  and `maxConnections`, and cap sockets per IP yourself ([SECURITY.md](SECURITY.md#known-limits)). If that
+  and `maxConnections`, and cap sockets per IP yourself ([SECURITY.md](SECURITY.md#known-limits-in-010)). If that
   server sits behind a proxy, list it in `trustedProxies`, or per-IP limits apply to the proxy's address and so to
   everyone at once. `handleUpgrade` takes over every upgrade it is given (it answers 404 for paths that are not
   the relay's), so route by path first if your server has WebSocket endpoints of its own: pass only `/v1/daemon`
@@ -227,15 +228,15 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
     cost in memory, so a flood of tiny messages is counted at what it costs. A daemon socket holds at most 16,384
     frames (held back past 8,192) and a viewer socket at most 16,384 messages. Empty data messages are dropped. The
     process needs about twice `maxRelayBufferedBytes` plus 75 KiB per session
-    ([SECURITY.md](SECURITY.md#known-limits)).
+    ([SECURITY.md](SECURITY.md#known-limits-in-010)).
   - A viewer cut for not reading backs off per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
 - **Known limits.** The per-IP caps do not bound a holder of an IPv6 /48 or a distributed flood. A process on the
   daemon's own host shares its IP: idle sockets from it cannot evict a daemon that has started talking, but one that
   sends a byte on each of more than 16 sockets per round trip can evict a TLS daemon mid-handshake for as long as
   it keeps that up. Token holders can deny service, `--open` must never sit behind a proxy, and a plain `ws://`
   public URL sends tokens in cleartext.
-  The full list is in [SECURITY.md](SECURITY.md#known-limits); operational limits (in-memory state, the vendored
-  contract, the unverified container) are in [CHANGELOG.md](CHANGELOG.md#known-limits).
+  The full list is in [SECURITY.md](SECURITY.md#known-limits-in-010); operational limits (in-memory state, the vendored
+  contract, the unverified container) are in [CHANGELOG.md](CHANGELOG.md#known-limits-in-010).
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 

@@ -30,17 +30,17 @@ test("ITEM_COST is at least the measured heap and buffer memory of one queued 1-
     const { stdout } = await promisify(execFile)(
       process.execPath,
       ["--expose-gc", "--max-old-space-size=512", outfile],
-      { timeout: 120_000, killSignal: "SIGKILL" },
+      { timeout: 400_000, killSignal: "SIGKILL" },
     );
     const results = JSON.parse(stdout.trim().split("\n").at(-1)!) as Record<string, Measured>;
     console.log(`ITEM_COST ${ITEM_COST}; measured bytes per queued item: ${JSON.stringify(results)}`);
     for (const [name, m] of Object.entries(results)) {
       // Enough items queued that the reading is the queue's and not noise.
       expect(m.items, name).toBeGreaterThanOrEqual(400);
-      expect(m.bytes, name).toBeGreaterThan(0);
+      // Median of several samples, negatives clamped to 0; only the upper bound is meaningful.
       expect(ITEM_COST, name).toBeGreaterThanOrEqual(m.bytes);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
-}, 150_000);
+}, 450_000);

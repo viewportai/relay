@@ -1,5 +1,7 @@
 # Viewport Relay: design
 
+> Preview: v0.1.0 is a preview release. The wire contract may change in 0.1.x; see Known limits.
+
 Status: v0.1.0, unreleased. Wire contract: `docs/reference/wire-protocol.mdx` (copy of the daemon's,
 which is the source; `make check` diffs them when both repos sit side by side).
 
@@ -16,9 +18,9 @@ node dist/bin.js     # from source; listens on 127.0.0.1:7072; the token admits 
 ```
 
 After the first release the same CLI ships as `npx @viewportai/relay` and as a container image built from the
-`Dockerfile`. It is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`, last run green at
-`1fe361c` (the `Dockerfile`, `package.json` and lockfile have not changed since); nothing builds it on push, and the
-container's runtime and healthcheck are not verified.
+`Dockerfile`. It is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`: built in CI (build-only, no push)
+at `e3bb4f8`, GitHub run 46287672525; nothing builds it on push, and the container's runtime and healthcheck are not
+verified.
 
 The snippets below are regions of the examples that `make examples` runs; `make docs` keeps them identical.
 Off loopback, `publicUrl` is required ([`listen-modes`](examples/ts/listen-modes/main.ts)):
@@ -305,7 +307,7 @@ Bob = relay ephemeral). All hex.
       `dist/` on Node 22.0.0 (the runtime minimum), and the wire contract against the daemon's, vendored at a named commit
       (actions pinned by commit SHA); `image.yml` manual only and build-only until release
 - [x] Repo hygiene: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, CHANGELOG, issue and PR templates
-- [x] Dockerfile builds in the manual, build-only `image.yml` workflow (last run green, at `1fe361c`)
+- [x] Dockerfile builds in the manual, build-only `image.yml` workflow (built in CI, build-only, no push, at `e3bb4f8`, GitHub run 46287672525)
 - [ ] Container runtime and healthcheck verified
 - [ ] Adversarial security review of the limits signed off as clean
 - [ ] docs.getviewport.com/relay pages checked against this build (some still describe the hosted-era Redis backplane)

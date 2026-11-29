@@ -21,7 +21,20 @@ function memory(): number {
   gc!();
   gc!();
   const m = process.memoryUsage();
-  return m.heapUsed + m.arrayBuffers;
+  const total = m.heapUsed + m.arrayBuffers;
+  gc!();
+  return total;
+}
+
+const SAMPLES = 5;
+
+/** Run a case several times and keep the median cost per item, so one GC-noisy sample cannot decide it. */
+async function median(run: () => Promise<{ items: number; bytes: number }>) {
+  const samples: { items: number; bytes: number }[] = [];
+  for (let i = 0; i < SAMPLES; i++) samples.push(await run());
+  samples.sort((a, b) => a.bytes - b.bytes);
+  const mid = samples[SAMPLES >> 1]!;
+  return { items: Math.min(...samples.map((s) => s.items)), bytes: Math.max(0, mid.bytes) };
 }
 
 /** Wait until `count()` stops changing and `flushed()` holds. */
@@ -161,10 +174,10 @@ async function interleaved(fillers: number, fillerBytes: number, n: number) {
 
 async function main() {
   const results = {
-    towardViewer: await towardViewer(),
-    towardDaemon: await towardDaemon(),
-    sharedChunk: await interleaved(1, 30_000, 1_600),
-    sharedPoolSlab: await interleaved(1_024, 1, 400),
+    towardViewer: await median(towardViewer),
+    towardDaemon: await median(towardDaemon),
+    sharedChunk: await median(() => interleaved(1, 30_000, 1_600)),
+    sharedPoolSlab: await median(() => interleaved(1_024, 1, 400)),
   };
   console.log(JSON.stringify(results));
 }

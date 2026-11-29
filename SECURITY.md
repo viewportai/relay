@@ -23,7 +23,7 @@ The hosted-era relay protocol that predates wire v1 (earlier history in this rep
 
 In scope: this package (registration, admission, routing, limits, the HTTP endpoints) and the relay side of the wire protocol. Out of scope for v1, by design: hiding metadata from the relay operator (hub ids, client IPs, connection counts, sizes, timing, the daemon `name` sent at registration, up to 128 characters, and the reason text on a daemon's channel close, passed to the viewer in plain text), and denial of service by a malicious relay operator. The daemon has its own repository and policy.
 
-## Known limits
+## Known limits in 0.1.0
 
 These are known and accepted for v0.1. Each is a way the relay can be degraded or misused within its design, not a
 way to read or alter a channel.

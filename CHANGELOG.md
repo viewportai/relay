@@ -93,15 +93,15 @@ Nothing here is published yet.
   `viewer-token:<n>` (the token's place in that role's list, never the token). Code that reads `principal` from an
   admission result sees these new strings.
 
-### Known limits
+### Known limits in 0.1.0
 
-Security-relevant limits are listed in [SECURITY.md](SECURITY.md#known-limits). Operational ones:
+Security-relevant limits are listed in [SECURITY.md](SECURITY.md#known-limits-in-010). Operational ones:
 
 - State is in memory in one process: a restart drops every connection, and daemons and viewers reconnect.
 - The vendored wire contract (`spec/vendor/daemon-wire.md`) is pinned to one daemon commit (`a473a5f`, named in its
   header) and only proves the relay's copy matches that commit. The daemon's wire doc has changed since and will
   change again before release; it is re-vendored once at the end, and the check then points at the public daemon.
-- The `Dockerfile` builds in CI (build-only, last run at `1fe361c`); the container's runtime and health check are not
+- The `Dockerfile` is built in CI (build-only, no push) at `e3bb4f8`, GitHub run 46287672525; the container's runtime and health check are not
   verified. The health check follows only environment-variable config: it dials `127.0.0.1` on
   `VIEWPORT_RELAY_PORT`, over HTTPS when `VIEWPORT_RELAY_TLS_CERT` is set. A relay configured by flags instead
   (`--port`, `--tls-cert`, `--host`) reports unhealthy, and so does `VIEWPORT_RELAY_HOST=::` wherever that socket
