@@ -37,7 +37,7 @@ export function resolveLimits(overrides: Partial<RelayLimits> = {}): RelayLimits
   const limits = { ...DEFAULT_LIMITS };
   for (const [key, value] of Object.entries(overrides)) {
     if (value === undefined) continue;
-    if (!(key in DEFAULT_LIMITS)) {
+    if (!Object.hasOwn(DEFAULT_LIMITS, key)) {
       throw new RelayError("relay.invalid_config", `Unknown limit "${key}".`, { details: { key } });
     }
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {

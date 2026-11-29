@@ -33,6 +33,9 @@ describe("limits (wire 6.3)", () => {
     );
     expect(() => resolveLimits({ maxConnections: 1.5 })).toThrow();
     expect(() => resolveLimits({ nope: 1 } as never)).toThrow(/Unknown limit/);
+    for (const name of ["constructor", "toString", "hasOwnProperty"]) {
+      expect(() => resolveLimits({ [name]: 5 } as never)).toThrow(/Unknown limit/);
+    }
     expect(resolveLimits({ maxConnections: undefined as never }).maxConnections).toBe(2000);
   });
 
@@ -231,8 +234,7 @@ describe("limits (wire 6.3)", () => {
       void b.v.closed.then((c) => cuts.push(c.code));
       const sessions = (r.relay as unknown as { sessions: Set<{ kind: string; conn?: number; queued?: number }> })
         .sessions;
-      const queuedOf = (conn: number) =>
-        [...sessions].find((s) => s.kind === "viewer" && s.conn === conn)?.queued ?? 0;
+      const queuedOf = (conn: number) => [...sessions].find((s) => s.kind === "viewer" && s.conn === conn)?.queued ?? 0;
       pause(daemon.ws);
       // Fill the kernel and the 1 MiB unacked window first; then A's frames queue in the relay.
       const chunk = Buffer.alloc(32 * 1024, 7);

@@ -47,6 +47,10 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
     expect(() => parseCli(["--port", "99999"], env)).toThrow(/port/);
     expect(() => parseCli(["--port", "abc"], env)).toThrow(/port/);
     expect(() => parseCli(["--limit", "nope=1"], env)).toThrow(/Unknown limit/);
+    // Inherited Object properties are not limits.
+    for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty"]) {
+      expect(() => parseCli(["--limit", `${name}=5`], env)).toThrow(/Unknown limit/);
+    }
     expect(() => parseCli(["--tls-cert", "x.pem"], env)).toThrow(/go together/);
     expect(() => parseCli(["--wat"], env)).toThrow();
     // A bad token names the flag or variable it came from.
