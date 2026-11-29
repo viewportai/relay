@@ -3,8 +3,9 @@ import { parseArgs } from "node:util";
 import { type Admission, checkToken, openAdmission, tokenAdmission } from "./admission.js";
 import { RelayError } from "./errors.js";
 import { DEFAULT_LIMITS, type RelayLimits } from "./limits.js";
+import { relayOrigin } from "./register.js";
 import { createRelay, type ListenOptions, type Logger, type Relay, type RelayOptions } from "./relay.js";
-import { isLoopbackHost } from "./security.js";
+import { isLoopbackHost, isLoopbackOrigin } from "./security.js";
 import { RELAY_VERSION } from "./version.js";
 
 export const USAGE = `viewport-relay ${RELAY_VERSION}: route Viewport daemons to viewers (wire contract v1)
@@ -42,6 +43,8 @@ const list = (value: string | undefined) =>
 interface CliConfig {
   relay: RelayOptions;
   listen: ListenOptions;
+  /** Logged at startup: the admission mode, and a warning when a shared token sits beside per-role tokens. */
+  notices: { level: "info" | "warn"; event: string; fields: Record<string, unknown> }[];
 }
 
 /** Flags override env. Refuses to run with no token unless `--open` on loopback (DESIGN 3). */
@@ -78,13 +81,22 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): CliCo
   const token = values.token ?? (env.VIEWPORT_RELAY_TOKEN || undefined);
   const daemons = values["daemon-token"] ?? list(env.VIEWPORT_RELAY_DAEMON_TOKENS);
   const viewers = values["viewer-token"] ?? list(env.VIEWPORT_RELAY_VIEWER_TOKENS);
+  const publicUrl = values["public-url"] ?? env.VIEWPORT_RELAY_PUBLIC_URL;
+  const notices: CliConfig["notices"] = [];
   let admission: Admission;
   if (values.open) {
     if (token || daemons.length || viewers.length) {
       throw new RelayError("relay.invalid_config", "--open cannot be combined with tokens.");
     }
     if (!isLoopbackHost(host)) throw new RelayError("relay.invalid_config", "--open only binds to loopback.");
+    if (publicUrl && !isLoopbackOrigin(relayOrigin(publicUrl))) {
+      throw new RelayError(
+        "relay.invalid_config",
+        `--open cannot be combined with a non-loopback public URL ("${publicUrl}"): --open admits loopback clients only. Use tokens to serve other machines.`,
+      );
+    }
     admission = openAdmission();
+    notices.push({ level: "info", event: "admission", fields: { mode: "open" } });
   } else {
     if (!token && daemons.length === 0 && viewers.length === 0) {
       throw new RelayError(
@@ -97,6 +109,28 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): CliCo
     for (const t of daemons) checkToken(t, values["daemon-token"] ? "--daemon-token" : "VIEWPORT_RELAY_DAEMON_TOKENS");
     for (const t of viewers) checkToken(t, values["viewer-token"] ? "--viewer-token" : "VIEWPORT_RELAY_VIEWER_TOKENS");
     admission = tokenAdmission({ ...(token ? { token } : {}), daemons, viewers });
+    notices.push({
+      level: "info",
+      event: "admission",
+      fields: {
+        mode: token ? (daemons.length || viewers.length ? "shared_and_per_role" : "shared") : "per_role",
+        shared_token: token !== undefined,
+        daemon_tokens: daemons.length,
+        viewer_tokens: viewers.length,
+      },
+    });
+    if (token && (daemons.length || viewers.length)) {
+      // Easy to do by accident: an old VIEWPORT_RELAY_TOKEN left exported while switching to per-role lists keeps
+      // admitting daemons and viewers alike, so a viewer link holder could still register daemons with it.
+      notices.push({
+        level: "warn",
+        event: "shared_token_with_role_tokens",
+        fields: {
+          source: values.token ? "--token" : "VIEWPORT_RELAY_TOKEN",
+          hint: "the shared token still admits both roles beside the per-role lists; unset VIEWPORT_RELAY_TOKEN (or drop --token) to use only the lists",
+        },
+      });
+    }
   }
 
   const limits: Partial<RelayLimits> = {};
@@ -119,7 +153,6 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): CliCo
   if ((cert === undefined) !== (key === undefined)) {
     throw new RelayError("relay.invalid_config", "--tls-cert and --tls-key go together.");
   }
-  const publicUrl = values["public-url"] ?? env.VIEWPORT_RELAY_PUBLIC_URL;
   const adminToken = values["admin-token"] ?? env.VIEWPORT_RELAY_ADMIN_TOKEN;
   const trustedProxies = values["trusted-proxy"] ?? list(env.VIEWPORT_RELAY_TRUSTED_PROXIES);
   return {
@@ -135,6 +168,7 @@ export function parseCli(argv: readonly string[], env: NodeJS.ProcessEnv): CliCo
       port,
       ...(cert && key ? { tls: { cert: readFileSync(cert), key: readFileSync(key) } } : {}),
     },
+    notices,
   };
 }
 
@@ -168,7 +202,12 @@ export async function runCli(
     return { code: 0 };
   }
   try {
-    const relay = createRelay({ ...config.relay, logger: jsonLogger(io.err) });
+    const logger = jsonLogger(io.err);
+    for (const { level, event, fields } of config.notices) {
+      logger[level](event, fields);
+      if (level === "warn") io.err(`viewport-relay: WARNING: ${String(fields.hint ?? event)}\n`);
+    }
+    const relay = createRelay({ ...config.relay, logger });
     const { url, origin } = await relay.listen(config.listen);
     io.err(`viewport-relay ${RELAY_VERSION} listening on ${url} (origin ${origin})\n`);
     return { code: 0, relay };

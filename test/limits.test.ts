@@ -346,7 +346,7 @@ describe("limits (wire 6.3)", () => {
     // Per-socket budget far above the relay-wide one, so only the relay-wide budget can cut here.
     r = await testRelay({
       limits: { maxBufferedBytes: 64 * 1024 * 1024, maxRelayBufferedBytes: 256 * 1024 },
-      adminToken: "admin-token-0123456789abcdef",
+      adminToken: "admin-t0ken-for-tests-0123456789",
     });
     const daemon = await r.daemon();
     const big = await r.viewer(daemon.hub);
@@ -373,7 +373,7 @@ describe("limits (wire 6.3)", () => {
     await until(() => r.relay.stats().viewers === 1);
     expect(r.relay.stats().daemons).toBe(1);
     const res = await fetch(`${r.url.replace("ws://", "http://")}/metrics`, {
-      headers: { authorization: "Bearer admin-token-0123456789abcdef" },
+      headers: { authorization: "Bearer admin-t0ken-for-tests-0123456789" },
     });
     const text = await res.text();
     expect(text).toContain(`relay_buffered_bytes_budget ${256 * 1024}`);

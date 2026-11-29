@@ -99,7 +99,14 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    relay from step 1 instead. Step 1's single token admits both roles, so whoever holds it can also register
    daemons and open viewers on your relay; that is fine on loopback, but whenever a token goes into pair links,
    start the relay with `VIEWPORT_RELAY_DAEMON_TOKENS` and `VIEWPORT_RELAY_VIEWER_TOKENS` instead and put only the
-   viewer token in the links.
+   viewer token in the links. Unset the shared token first: left exported, it stays valid for both roles beside the
+   lists (the relay warns `shared_token_with_role_tokens` at startup).
+
+   ```bash
+   unset VIEWPORT_RELAY_TOKEN
+   export VIEWPORT_RELAY_DAEMON_TOKENS=$(openssl rand -hex 32) VIEWPORT_RELAY_VIEWER_TOKENS=$(openssl rand -hex 32)
+   node dist/bin.js
+   ```
 
    This needs the daemon's 0.32 rebuild, which is its default branch from that release onward. Older checkouts
    have no `examples/ts/pair-relay`; check with `ls examples/ts/pair-relay` after cloning. Clone it next to this

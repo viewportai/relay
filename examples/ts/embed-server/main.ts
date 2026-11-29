@@ -4,13 +4,15 @@
  * URL daemons dial; its origin binds every registration proof, so set it to exactly what daemons will use.
  */
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { createRelay, tokenAdmission } from "@viewportai/relay";
 import { connectDaemon } from "@viewportai/relay/testing";
 
-const token = "example-token-0123456789abcdef";
-const adminToken = "admin-token-0123456789abcdef";
+// Fresh random tokens per run, like `openssl rand -hex 32`: never hardcode one.
+const token = randomBytes(32).toString("hex");
+const adminToken = randomBytes(32).toString("hex");
 
 // On your own server the relay's caps only see sockets that reach the upgrade. Bound the rest yourself: header and
 // request timeouts, a socket cap, and (not shown) a per-IP count on "connection". See SECURITY.md, Known limits.

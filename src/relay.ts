@@ -311,6 +311,13 @@ class RelayServer implements Relay {
     }
     this.isTrustedProxy = trustedProxyMatcher(proxies);
     if (options.publicUrl !== undefined) this.publicOrigin = relayOrigin(options.publicUrl);
+    if (isOpenAdmission(this.admission) && this.publicOrigin !== undefined && !isLoopbackOrigin(this.publicOrigin)) {
+      // A public URL off loopback says daemons dial from elsewhere, which openAdmission() would refuse anyway.
+      throw new RelayError(
+        "relay.invalid_config",
+        `openAdmission() cannot be combined with a non-loopback publicUrl ("${this.publicOrigin}"): it admits loopback clients only.`,
+      );
+    }
     this.admitted = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
     this.failed = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
     // The relay forgives one cut unless told otherwise; an explicit `graceStrikes: undefined` keeps that default.

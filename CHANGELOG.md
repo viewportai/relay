@@ -69,6 +69,21 @@ Nothing here is published yet.
 - A daemon whose 1 MiB unacked window is full and that acks nothing for `slowDaemonMs` (10 s) is closed with 4013,
   whether its viewers are held back or not, as wire 6.3 says.
 
+- `viewport-relay` logs its admission mode at startup (`admission`: `open`, `shared`, `per_role` or
+  `shared_and_per_role`, with token counts, never tokens) and warns (`shared_token_with_role_tokens`, plus a plain
+  `WARNING:` line on stderr) when `VIEWPORT_RELAY_TOKEN` or `--token` is set beside per-role tokens: the shared token
+  stays valid for both roles.
+- `--open` with a non-loopback public URL (`--public-url` or `VIEWPORT_RELAY_PUBLIC_URL`) is refused at startup,
+  and `createRelay()` refuses `openAdmission()` with a non-loopback `publicUrl`.
+- The examples generate their tokens per run (`crypto.randomBytes`), and `checkToken` (so the CLI,
+  `tokenAdmission()` and `adminToken`) refuses the literal tokens they used to hardcode.
+
+### Changed
+
+- For embedders: `tokenAdmission()` returns a principal per token and role, `daemon-token:<n>` or
+  `viewer-token:<n>` (the token's place in that role's list, never the token). Code that reads `principal` from an
+  admission result sees these new strings.
+
 ### Known limits
 
 Security-relevant limits are listed in [SECURITY.md](SECURITY.md#known-limits). Operational ones:

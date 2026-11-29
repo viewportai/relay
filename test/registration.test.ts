@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { CLOSE } from "../src/errors.js";
-import { createRelay, openAdmission, type Relay } from "../src/index.js";
+import { createRelay, openAdmission, type Relay, tokenAdmission } from "../src/index.js";
 import { connectDaemon, daemonKey, registerProof, type TestRelay, testRelay } from "../src/testing/index.js";
-import { raw, until } from "./helpers.js";
+import { raw, TOKEN, until } from "./helpers.js";
 
 let relays: (TestRelay | Relay)[] = [];
 afterEach(async () => {
@@ -223,14 +223,15 @@ describe("daemon registration (wire 6.1)", () => {
   });
 
   test("an external server with publicUrl registers daemons against that origin", async () => {
-    const relay = createRelay({ admission: openAdmission(), publicUrl: "wss://relay.example" });
+    // Token admission: openAdmission() refuses a public URL off loopback.
+    const relay = createRelay({ admission: tokenAdmission({ token: TOKEN }), publicUrl: "wss://relay.example" });
     relays.push(relay);
     const { createServer } = await import("node:http");
     const server = createServer((req, res) => relay.handleRequest(req, res));
     server.on("upgrade", (req, socket, head) => relay.handleUpgrade(req, socket, head));
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const port = (server.address() as { port: number }).port;
-    const daemon = await connectDaemon(`ws://127.0.0.1:${port}`, { origin: "wss://relay.example" });
+    const daemon = await connectDaemon(`ws://127.0.0.1:${port}`, { origin: "wss://relay.example", token: TOKEN });
     expect(daemon.hub).toMatch(/^vpd_/);
     daemon.ws.terminate();
     server.closeAllConnections();

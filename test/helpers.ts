@@ -72,4 +72,4 @@ export async function until(check: () => boolean, timeoutMs = 5_000): Promise<vo
 export const TOKEN = "t0ken-for-both-roles-0123456789";
 export const DAEMON_TOKEN = "daemon-only-token-0123456789";
 export const VIEWER_TOKEN = "viewer-only-token-0123456789";
-export const ADMIN_TOKEN = "admin-token-0123456789abcdef";
+export const ADMIN_TOKEN = "admin-t0ken-for-tests-0123456789";

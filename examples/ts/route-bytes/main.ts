@@ -4,10 +4,11 @@
  * ciphertext it cannot read. The daemon and viewer here are the fakes from `@viewportai/relay/testing`.
  */
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { createRelay, tokenAdmission } from "@viewportai/relay";
 import { connectDaemon, connectViewer } from "@viewportai/relay/testing";
 
-const token = "example-token-0123456789abcdef"; // use `openssl rand -hex 32`
+const token = randomBytes(32).toString("hex"); // a fresh random token per run, like `openssl rand -hex 32`
 
 // #region readme
 const relay = createRelay({ admission: tokenAdmission({ token }) });

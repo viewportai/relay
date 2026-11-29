@@ -5,10 +5,11 @@
  * On loopback `openAdmission()` admits anyone, for local development only.
  */
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
 import { createRelay, openAdmission, tokenAdmission } from "@viewportai/relay";
 import { connectDaemon } from "@viewportai/relay/testing";
 
-const token = "example-token-0123456789abcdef";
+const token = randomBytes(32).toString("hex"); // a fresh random token per run, like `openssl rand -hex 32`
 
 const refused = await createRelay({ admission: tokenAdmission({ token }) })
   .listen({ port: 0, host: "0.0.0.0" })

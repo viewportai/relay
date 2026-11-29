@@ -1,7 +1,9 @@
 import { describe, expect, test } from "vitest";
+import { checkToken, openAdmission } from "../src/admission.js";
 import { jsonLogger, parseCli, runCli, USAGE } from "../src/cli.js";
+import { createRelay } from "../src/relay.js";
 import { connectDaemon } from "../src/testing/index.js";
-import { TOKEN } from "./helpers.js";
+import { DAEMON_TOKEN, TOKEN, VIEWER_TOKEN } from "./helpers.js";
 
 const io = () => {
   const out: string[] = [];
@@ -100,6 +102,91 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
     expect(run.err.join("")).not.toContain(TOKEN);
     daemon.ws.terminate();
     await relay!.close();
+  });
+
+  // A VIEWPORT_RELAY_TOKEN left exported while switching to per-role lists keeps admitting both roles.
+  test("logs the admission mode at startup and warns loudly when a shared token sits beside per-role tokens", async () => {
+    const mixed = io();
+    const { code, relay } = await runCli(
+      ["--port", "0"],
+      {
+        VIEWPORT_RELAY_TOKEN: TOKEN,
+        VIEWPORT_RELAY_DAEMON_TOKENS: DAEMON_TOKEN,
+        VIEWPORT_RELAY_VIEWER_TOKENS: VIEWER_TOKEN,
+      },
+      mixed.io,
+    );
+    expect(code).toBe(0);
+    await relay!.close();
+    const lines = mixed.err
+      .join("")
+      .split("\n")
+      .filter((l) => l.startsWith("{"));
+    const events = lines.map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(events.find((e) => e.message === "admission")).toMatchObject({
+      level: "info",
+      mode: "shared_and_per_role",
+      shared_token: true,
+      daemon_tokens: 1,
+      viewer_tokens: 1,
+    });
+    expect(events.find((e) => e.message === "shared_token_with_role_tokens")).toMatchObject({
+      level: "warn",
+      source: "VIEWPORT_RELAY_TOKEN",
+    });
+    expect(mixed.err.join("")).toMatch(/viewport-relay: WARNING: .*unset VIEWPORT_RELAY_TOKEN/);
+    for (const t of [TOKEN, DAEMON_TOKEN, VIEWER_TOKEN]) expect(mixed.err.join("")).not.toContain(t);
+
+    const modes: [string[], NodeJS.ProcessEnv, string][] = [
+      [[], { VIEWPORT_RELAY_TOKEN: TOKEN }, "shared"],
+      [["--daemon-token", DAEMON_TOKEN, "--viewer-token", VIEWER_TOKEN], {}, "per_role"],
+      [["--open"], {}, "open"],
+    ];
+    for (const [argv, env, mode] of modes) {
+      const config = parseCli(argv, env);
+      if (typeof config === "string") throw new Error("expected a config");
+      expect(config.notices).toEqual([
+        expect.objectContaining({ event: "admission", fields: expect.objectContaining({ mode }) }),
+      ]);
+    }
+    const flag = parseCli(["--token", TOKEN, "--daemon-token", DAEMON_TOKEN], {});
+    if (typeof flag === "string") throw new Error("expected a config");
+    expect(flag.notices.find((n) => n.level === "warn")?.fields.source).toBe("--token");
+  });
+
+  test("--open is refused with a non-loopback public URL, from the flag or the environment", async () => {
+    expect(() => parseCli(["--open", "--public-url", "wss://relay.example"], {})).toThrow(
+      /--open cannot be combined with a non-loopback public URL/,
+    );
+    expect(() => parseCli(["--open"], { VIEWPORT_RELAY_PUBLIC_URL: "ws://10.0.0.5:7072" })).toThrow(/non-loopback/);
+    expect(parseCli(["--open", "--public-url", "ws://127.0.0.1:7072"], {})).toMatchObject({
+      relay: { publicUrl: "ws://127.0.0.1:7072" },
+    });
+    const bad = io();
+    expect((await runCli(["--open", "--public-url", "wss://relay.example"], {}, bad.io)).code).toBe(2);
+    expect(bad.err.join("")).toMatch(/non-loopback public URL/);
+    // The library refuses the same combination.
+    expect(() => createRelay({ admission: openAdmission(), publicUrl: "wss://relay.example" })).toThrow(
+      /openAdmission\(\) cannot be combined with a non-loopback publicUrl/,
+    );
+  });
+
+  // The examples once hardcoded these; they pass every other check, so they are refused by name.
+  test("tokens the examples once published are refused everywhere a token is checked", () => {
+    const published = [
+      "example-token-0123456789abcdef",
+      "admin-token-0123456789abcdef",
+      "daemon-token-0123456789abcdef",
+      "viewer-token-0123456789abcdef",
+      "not-a-token-0123456789abcdef",
+    ];
+    for (const t of published) {
+      expect(() => checkToken(t, "token")).toThrow(/published in the relay's examples/);
+      expect(() => parseCli(["--token", t], {})).toThrow(/^--token: .*published/);
+      expect(() => parseCli([], { VIEWPORT_RELAY_VIEWER_TOKENS: t })).toThrow(/published/);
+    }
+    expect(() => createRelay({ admission: openAdmission(), adminToken: published[1] })).toThrow(/published/);
+    expect(() => checkToken("example-token-0123456789abcdeF", "token")).not.toThrow();
   });
 
   test("jsonLogger writes one JSON line per event and drops debug", () => {

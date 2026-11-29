@@ -38,6 +38,17 @@ export type Admission = (request: AdmissionRequest) => Promise<AdmissionResult>;
 
 const OPEN = Symbol.for("viewport.relay.openAdmission");
 const MIN_TOKEN_CHARS = 16;
+/**
+ * Tokens this repo's examples once hardcoded. They pass every other check, and anything published gets copied into
+ * real configs, so they are refused by name. The examples now generate their tokens per run.
+ */
+const PUBLISHED_EXAMPLE_TOKENS: ReadonlySet<string> = new Set([
+  "example-token-0123456789abcdef",
+  "admin-token-0123456789abcdef",
+  "daemon-token-0123456789abcdef",
+  "viewer-token-0123456789abcdef",
+  "not-a-token-0123456789abcdef",
+]);
 
 export interface TokenAdmissionOptions {
   /** Admits both roles. Defaults to `VIEWPORT_RELAY_TOKEN` when no option is given. */
@@ -60,7 +71,8 @@ export function lowEntropyToken(token: string): boolean {
 }
 
 /**
- * Throws unless `token` is RFC 7230 token characters, long enough and not visibly low-entropy (`lowEntropyToken`).
+ * Throws unless `token` is RFC 7230 token characters, long enough, not visibly low-entropy (`lowEntropyToken`) and
+ * not one of the tokens the examples once published.
  * `where` names its source in the message.
  */
 export function checkToken(token: string, where: string): void {
@@ -71,6 +83,12 @@ export function checkToken(token: string, where: string): void {
     throw new RelayError(
       "relay.invalid_config",
       `${where}: tokens must be at least ${MIN_TOKEN_CHARS} characters (try \`openssl rand -hex 32\`).`,
+    );
+  }
+  if (PUBLISHED_EXAMPLE_TOKENS.has(token)) {
+    throw new RelayError(
+      "relay.invalid_config",
+      `${where}: this token was published in the relay's examples; generate your own with \`openssl rand -hex 32\`.`,
     );
   }
   if (lowEntropyToken(token)) {

@@ -246,7 +246,8 @@ describe("tokenAdmission and openAdmission", () => {
       ok: false,
       code: "relay.forbidden",
     });
-    const relay: Relay = createRelay({ admission: open, publicUrl: "wss://relay.example" });
+    expect(() => createRelay({ admission: open, publicUrl: "wss://relay.example" })).toThrow(/non-loopback publicUrl/);
+    const relay: Relay = createRelay({ admission: open, publicUrl: "ws://127.0.0.1:7072" });
     await expect(relay.listen({ host: "0.0.0.0", port: 0 })).rejects.toThrow(/only listens on loopback/);
     await relay.close();
     expect(() => createRelay({ admission: open, trustedProxies: ["10.0.0.1"] })).toThrow(/trustedProxies/);

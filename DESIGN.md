@@ -107,7 +107,10 @@ CLI `viewport-relay` with flags or env `VIEWPORT_RELAY_*` (`TOKEN`, `DAEMON_TOKE
 `PORT`, `PUBLIC_URL`, `ADMIN_TOKEN`, `TRUSTED_PROXIES`, `TLS_CERT`, `TLS_KEY`, limit overrides such as
 `MAX_MESSAGE_BYTES`, or `--limit name=value`). `--token` admits both roles.
 Default port 7072 (daemon 7070, Console 7071). It refuses to start with no token unless bound to loopback with
-`--open`. Tokens are RFC 7230 `token` characters. The relay echoes only `viewport.relay.v1` as the WebSocket
+`--open`, and refuses `--open` with a public URL off loopback (`createRelay()` refuses `openAdmission()` with one
+too). At startup it logs its admission mode, and warns when `--token` or `VIEWPORT_RELAY_TOKEN` is set beside
+per-role tokens, since the shared token then stays valid for both roles. Tokens are RFC 7230 `token` characters,
+and the literal tokens the examples once hardcoded are refused. The relay echoes only `viewport.relay.v1` as the WebSocket
 subprotocol. `relay.rate_limited` status frames carry `retry_after_ms`.
 
 ## 4. Module map
