@@ -12,6 +12,12 @@ export interface RelayLimits {
    * whose traffic finds it over this budget is closed instead: the daemon is never dropped for a viewer's traffic.
    */
   maxBufferedBytes: number;
+  /**
+   * Bytes buffered across every socket of the relay together (each viewer's and daemon's buffer, and messages held
+   * back while gated). Past it the largest holders are closed with `relay.slow_consumer` (4013) until the total is
+   * back under, and new upgrades are refused with `relay.rate_limited` (4008). Default 256 MiB.
+   */
+  maxRelayBufferedBytes: number;
   maxViewersPerHub: number;
   /** Live sockets, daemons and viewers together. */
   maxConnections: number;
@@ -25,6 +31,7 @@ export interface RelayLimits {
 export const DEFAULT_LIMITS: Readonly<RelayLimits> = Object.freeze({
   maxMessageBytes: 65_600,
   maxBufferedBytes: 4 * 1024 * 1024,
+  maxRelayBufferedBytes: 256 * 1024 * 1024,
   maxViewersPerHub: 64,
   maxConnections: 2000,
   maxConnectionsPerIp: 50,

@@ -82,7 +82,7 @@ interface Relay {
 }
 interface RelayStats { hubs; daemons; pendingDaemons; viewers; connections: number }
 interface RelayLimits {
-  maxMessageBytes; maxBufferedBytes; maxViewersPerHub; maxConnections; maxConnectionsPerIp;
+  maxMessageBytes; maxBufferedBytes; maxRelayBufferedBytes; maxViewersPerHub; maxConnections; maxConnectionsPerIp;
   upgradesPerMinutePerIp; pingIntervalMs; registerTimeoutMs: number;
 }
 type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; hub?: string; ip: string;
@@ -162,6 +162,12 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     while the relay has no known origin, is closed with 1011.
   - `ip_hash` = HMAC-SHA256(per-process salt, hub || 0 || ip), hex: stable per hub, not linkable across hubs.
   - Buffer limit applies to each socket. A slow viewer socket is closed with 4013.
+  - A relay-wide budget, `maxRelayBufferedBytes` (256 MiB), covers every socket's buffer, daemon queues and held
+    messages together, checked every 250 ms and on each upgrade. Past it the largest holders are closed with 4013
+    and terminated at once (the close frame would only queue behind what they hold) until the total is under it,
+    and upgrades are refused with 4008 meanwhile. A daemon socket can be the largest holder: one token holder with
+    many hubs and viewers that never read cannot grow the relay past the budget. `/metrics` reports
+    `relay_buffered_bytes` and `relay_buffered_bytes_budget`.
   - The daemon socket is shared by every viewer of its hub, so its buffer is accounted per viewer. Over budget, the
     viewer whose unflushed frames hold the largest share is cut with 4013, but only past its fair share (the budget
     split across the hub's viewers, never under two maximum frames). Bytes of viewers that left, were cut, or whose

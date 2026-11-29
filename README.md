@@ -90,7 +90,9 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
 4. Optional, needs the daemon repo: connect a real daemon. In [Viewport Daemon](https://github.com/viewportai/daemon),
    `connectRelay` registers a daemon's hub on a relay. Its `pair-relay` example pairs a viewer and streams a
    session through a relay; by default it uses an in-process stand-in, and with these two variables set it uses the
-   relay from step 1 instead (one token for both roles, so it may go in pair links).
+   relay from step 1 instead. Step 1's single token admits both roles, so whoever holds it can also register
+   daemons and open viewers on your relay; that is fine on loopback, but whenever a token goes into pair links,
+   start the relay with `--daemon-token` and `--viewer-token` and put only the viewer token in the links.
 
    This needs the daemon's 0.32 rebuild, which is its default branch from that release onward. Older checkouts
    have no `examples/ts/pair-relay`; check with `ls examples/ts/pair-relay` after cloning. Clone it next to this
@@ -104,8 +106,8 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
      corepack pnpm exec tsx examples/ts/pair-relay/main.ts
    ```
 
-   The relay from step 1 logs the daemon's hub coming online. With separate tokens, start the relay with
-   `--daemon-token` and `--viewer-token` and pass `viewerToken` to `connectRelay` instead.
+   The relay from step 1 logs the daemon's hub coming online. With separate tokens, pass `viewerToken` to
+   `connectRelay` so pair links carry the viewer token only.
 
 To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://relay.example`, no path): its origin
 binds every registration proof ([`listen-modes`](examples/ts/listen-modes/main.ts) shows the same from the
@@ -147,7 +149,9 @@ or `X-Real-IP` arrives from a peer that is not a trusted proxy.
   a channel or pair with a daemon.
 - **Denial-of-service bounds (defaults, all overridable).** Upgrades are limited to 120 per minute per IP (plain
   HTTP 429 past twice that); connections are capped at 2,000 in total, 50 per IP and 64 viewers per hub; messages
-  at 65,600 bytes; each socket's buffer at 4 MiB. The daemon socket is shared by every viewer of its hub, so its
+  at 65,600 bytes; each socket's buffer at 4 MiB, and every socket's buffers together at 256 MiB
+  (`maxRelayBufferedBytes`): past that the largest holders, viewer or daemon, are closed (4013) until the relay is
+  back under, and new upgrades are refused (4008) meanwhile. The daemon socket is shared by every viewer of its hub, so its
   buffer is accounted per viewer: the viewer holding the largest share over its fair share is cut (4013), never
   the daemon for a viewer's traffic. Past twice the budget, viewer traffic is held back; past four times (only
   possible when one message exceeds twice the budget), or without draining at least `min(64 KiB, budget / 4)` in

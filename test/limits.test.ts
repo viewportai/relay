@@ -18,6 +18,7 @@ describe("limits (wire 6.3)", () => {
     expect(DEFAULT_LIMITS).toEqual({
       maxMessageBytes: 65_600,
       maxBufferedBytes: 4 * 1024 * 1024,
+      maxRelayBufferedBytes: 256 * 1024 * 1024,
       maxViewersPerHub: 64,
       maxConnections: 2000,
       maxConnectionsPerIp: 50,
@@ -301,6 +302,79 @@ describe("limits (wire 6.3)", () => {
     expect((await second.nextFrame()).body.toString()).toBe("after");
     expect(viewerSession().queued).toBeGreaterThanOrEqual(0);
   }, 30_000);
+
+  // A relay-wide budget across every socket: one token holder must not be able to grow the relay's memory without
+  // bound by opening many hubs and viewers that never read.
+  test("relay-wide budget: the largest viewer holder is cut with 4013; the others stay", async () => {
+    // Per-socket budget far above the relay-wide one, so only the relay-wide budget can cut here.
+    r = await testRelay({
+      limits: { maxBufferedBytes: 64 * 1024 * 1024, maxRelayBufferedBytes: 256 * 1024 },
+      adminToken: "admin-token-0123456789abcdef",
+    });
+    const daemon = await r.daemon();
+    const big = await r.viewer(daemon.hub);
+    await big.online();
+    const { conn: bigConn } = await daemon.nextOpen();
+    const small = await r.viewer(daemon.hub);
+    await small.online();
+    const { conn: smallConn } = await daemon.nextOpen();
+    pause(big.ws);
+    pause(small.ws);
+    daemon.send(smallConn, Buffer.alloc(1024, 1));
+    const chunk = Buffer.alloc(64 * 1024, 7);
+    let closeFrame: { op: number; conn: number; body: Buffer } | undefined;
+    const watch = (async () => {
+      closeFrame = await daemon.nextFrame(15_000);
+    })();
+    for (let i = 0; i < 400 && !closeFrame; i++) {
+      daemon.send(bigConn, chunk);
+      await sleep(2);
+    }
+    await watch;
+    expect(closeFrame).toMatchObject({ op: OP.close, conn: bigConn });
+    expect(decodeCloseBody(closeFrame!.body)?.code).toBe(CLOSE.slowConsumer);
+    await until(() => r.relay.stats().viewers === 1);
+    expect(r.relay.stats().daemons).toBe(1);
+    const res = await fetch(`${r.url.replace("ws://", "http://")}/metrics`, {
+      headers: { authorization: "Bearer admin-token-0123456789abcdef" },
+    });
+    const text = await res.text();
+    expect(text).toContain(`relay_buffered_bytes_budget ${256 * 1024}`);
+    expect(text).toMatch(/^relay_buffered_bytes \d+$/m);
+    expect(text).toContain('relay_memory_sheds_total{role="viewer"} 1');
+  }, 30_000);
+
+  test("relay-wide budget: a daemon socket that is the largest holder is closed; its viewers hear hub_offline", async () => {
+    r = await testRelay({ limits: { maxBufferedBytes: 64 * 1024 * 1024, maxRelayBufferedBytes: 256 * 1024 } });
+    const daemon = await r.daemon();
+    const viewers = [];
+    for (let i = 0; i < 4; i++) {
+      const v = await r.viewer(daemon.hub);
+      await v.online();
+      await daemon.nextOpen();
+      viewers.push(v);
+    }
+    pause(daemon.ws);
+    const chunk = Buffer.alloc(32 * 1024, 7);
+    for (let i = 0; i < 400 && r.relay.stats().daemons === 1; i++) {
+      for (const v of viewers) v.send(chunk);
+      await sleep(5);
+    }
+    await until(() => r.relay.stats().daemons === 0, 15_000);
+    expect(await viewers[0]!.nextStatus()).toBe("relay.hub_offline");
+    expect(r.relay.stats().viewers).toBe(4);
+  }, 30_000);
+
+  test("relay-wide budget: while over it, new upgrades are refused with 4008", async () => {
+    r = await testRelay({ limits: { maxRelayBufferedBytes: 1024 } });
+    (r.relay as unknown as { bufferedTotal(): number }).bufferedTotal = () => 2048;
+    const refused = raw(`${r.url}/v1/viewer?hub=${daemonKey().hub}`);
+    expect(JSON.parse((await refused.next()) as string)).toMatchObject({ code: "relay.rate_limited" });
+    expect((await refused.closed).code).toBe(CLOSE.rateLimited);
+    (r.relay as unknown as { bufferedTotal(): number }).bufferedTotal = () => 0;
+    const admitted = await r.viewer(daemonKey().hub);
+    expect(await admitted.nextStatus()).toBe("relay.hub_offline");
+  });
 
   test("per-IP cap: the next socket hears rate_limited with retry_after_ms, then 4008", async () => {
     r = await testRelay({ limits: { maxConnectionsPerIp: 2 } });

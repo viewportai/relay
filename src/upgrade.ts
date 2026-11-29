@@ -58,6 +58,8 @@ interface UpgradeHost {
   originKnown(): boolean;
   /** Live sockets plus other upgrades still in flight (not yet accepted or refused). */
   connectionCount(): number;
+  /** True while the relay is over its relay-wide buffer budget: new sockets are refused (4008). */
+  overMemory?(): boolean;
   /** This upgrade was refused: it no longer counts as in flight. */
   refused?(): void;
   ipCount(ip: string): number;
@@ -176,6 +178,7 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
   if (host.connectionCount() >= host.limits.maxConnections) {
     return reject("cap_total", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
   }
+  if (host.overMemory?.()) return reject("memory", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
 
   // Admission gets registerTimeoutMs to answer; past it the socket is refused with 1011 and its signal aborts.
   let decision: AdmissionResult;

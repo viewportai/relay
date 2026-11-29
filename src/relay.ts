@@ -161,6 +161,8 @@ interface Hub {
   viewers: Set<ViewerSession>;
 }
 
+/** How often the relay-wide buffered total is checked against maxRelayBufferedBytes (upgrades also check it). */
+const MEMORY_CHECK_MS = 250;
 /** How often a gated daemon socket is checked for draining. */
 const GATE_POLL_MS = 25;
 const DEFAULT_SLOW_DAEMON_MS = 10_000;
@@ -219,6 +221,7 @@ class RelayServer implements Relay {
   private publicOrigin: string | undefined;
   private server: Server | undefined;
   private pingTimer: NodeJS.Timeout | undefined;
+  private memoryTimer: NodeJS.Timeout | undefined;
   private closed = false;
   /** Upgrade sockets not yet handed to a session (admission may still be running): destroyed on close. */
   private readonly upgrading = new Set<Duplex>();
@@ -264,6 +267,8 @@ class RelayServer implements Relay {
     });
     this.pingTimer = setInterval(() => this.heartbeat(), this.limits.pingIntervalMs);
     this.pingTimer.unref();
+    this.memoryTimer = setInterval(() => this.checkMemory(), MEMORY_CHECK_MS);
+    this.memoryTimer.unref();
   }
 
   get origin(): string | undefined {
@@ -335,6 +340,11 @@ class RelayServer implements Relay {
         originKnown: () => this.publicOrigin !== undefined,
         // This upgrade is in `upgrading` itself; every other one in there holds a socket too.
         connectionCount: () => this.sessions.size + Math.max(0, this.upgrading.size - 1),
+        overMemory: () => {
+          const over = this.bufferedTotal() > this.limits.maxRelayBufferedBytes;
+          if (over) this.checkMemory();
+          return over;
+        },
         ipCount: (ip) => this.perIp.get(limitKey(ip)) ?? 0,
         hubViewerCount: (hub) => this.hubs.get(hub)?.viewers.size ?? 0,
         count: (metric, labels) => this.count(metric, labels),
@@ -379,6 +389,7 @@ class RelayServer implements Relay {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.pingTimer);
+    clearInterval(this.memoryTimer);
     this.closing.abort();
     // An upgrade still in admission (or refused and waiting out its close grace) would hold server.close open.
     for (const socket of this.upgrading) socket.destroy();
@@ -956,6 +967,39 @@ class RelayServer implements Relay {
     this.counters.set(key, (this.counters.get(key) ?? 0) + by);
   }
 
+  /** Bytes one session holds in the relay: its socket's buffer, plus a daemon's queue or a viewer's held messages. */
+  private holding(s: DaemonSession | ViewerSession): number {
+    return s.kind === "daemon" ? pending(s) : s.ws.bufferedAmount + s.heldBytes;
+  }
+
+  /** Bytes buffered across every live socket of the relay. */
+  private bufferedTotal(): number {
+    let total = 0;
+    for (const s of this.sessions) total += this.holding(s);
+    return total;
+  }
+
+  /**
+   * The relay-wide budget (maxRelayBufferedBytes): past it, close the largest holders first with
+   * relay.slow_consumer until the total is under it again. They are terminated at once, since what they hold is
+   * the memory to free (a close frame would only queue behind it). A daemon socket can be the largest holder.
+   */
+  private checkMemory(): void {
+    const budget = this.limits.maxRelayBufferedBytes;
+    let total = this.bufferedTotal();
+    if (total <= budget) return;
+    const holders = [...this.sessions].map((s) => ({ s, bytes: this.holding(s) })).sort((a, b) => b.bytes - a.bytes);
+    for (const { s, bytes } of holders) {
+      if (total <= budget || bytes === 0) break;
+      total -= bytes;
+      this.count("relay_memory_sheds_total", { role: s.kind });
+      this.logger.warn("relay_memory_shed", { role: s.kind, ip: s.ip, bytes, total, budget });
+      if (s.kind === "viewer") this.dropViewer(s, CLOSE.slowConsumer, true);
+      else this.dropDaemon(s, CLOSE.slowConsumer);
+      s.ws.terminate();
+    }
+  }
+
   /** Bytes buffered on every daemon socket together. */
   private daemonBufferedBytes(): number {
     let total = 0;
@@ -974,6 +1018,10 @@ class RelayServer implements Relay {
       `relay_viewers ${s.viewers}`,
       "# TYPE relay_connections gauge",
       `relay_connections ${s.connections}`,
+      "# TYPE relay_buffered_bytes gauge",
+      `relay_buffered_bytes ${this.bufferedTotal()}`,
+      "# TYPE relay_buffered_bytes_budget gauge",
+      `relay_buffered_bytes_budget ${this.limits.maxRelayBufferedBytes}`,
       "# TYPE relay_daemon_buffered_bytes gauge",
       `relay_daemon_buffered_bytes ${this.daemonBufferedBytes()}`,
       "# TYPE relay_offenders gauge",

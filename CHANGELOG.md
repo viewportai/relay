@@ -22,7 +22,8 @@ Nothing here is published yet.
   subprotocol form `viewport.relay.v1, auth.<token>`.
 - Limits (wire 6.3 defaults, all overridable): message size, per-socket buffer, connections in total, per IP and
   per hub, upgrades per minute per IP (plain HTTP 429 past twice the limit). Per-IP limits and backoff count an
-  IPv6 client by its /64. Proxy headers from a peer that is not a trusted proxy log one warning per process.
+  IPv6 client by its /64. A relay-wide buffer budget (`maxRelayBufferedBytes`, 256 MiB) closes the largest holders
+  (4013) and refuses upgrades (4008) while over it. Proxy headers from a peer that is not a trusted proxy log one warning per process.
 - Backpressure on the shared daemon socket: per-viewer accounting that cuts the viewer over its fair share (4013),
   bytes of cut viewers retired from the budget, a hard cap that holds viewer traffic past twice the budget and
   closes a daemon past four times or when it stops draining, drain progress measured through a 64 KiB write window
