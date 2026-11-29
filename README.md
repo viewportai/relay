@@ -167,7 +167,11 @@ or `X-Real-IP` arrives from a peer that is not a trusted proxy.
   across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.
   Per-IP limits do not stop a distributed flood from filling the global connection cap; they count an IPv6 client
   by its /64. `--open` admits anyone on loopback and refuses requests carrying X-Forwarded-For, Forwarded or
-  X-Real-IP, or a non-loopback Origin; never put it behind a reverse proxy.
+  X-Real-IP, or a non-loopback Origin; never put it behind a reverse proxy. When a daemon stalls, a viewer whose
+  unread bytes pass its fair share is cut (4013), not paused: viewers must keep their traffic small. Viewers waiting
+  on an offline hub hold a slot of `maxViewersPerHub` until they leave; there is no timeout for them. The vendored
+  wire contract (`spec/vendor/daemon-wire.md`) only proves the relay's copy matches a daemon commit; re-vendor and
+  point the check at the public daemon once it is published.
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
