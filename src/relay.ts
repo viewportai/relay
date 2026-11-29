@@ -102,6 +102,16 @@ interface Session {
   ws: WebSocket;
   ip: string;
   alive: boolean;
+  /**
+   * Bytes this peer has drained: a viewer's bytes flushed to its socket, a daemon's bytes acked. A pong waits
+   * behind the peer's backlog, so a peer reading steadily through a large backlog answers late; drain progress
+   * since the last heartbeat counts as alive as well (wire 6.3: a reading peer is cut only past its buffer budget).
+   */
+  drained: number;
+  /** `drained` at the last heartbeat. */
+  drainedMark: number;
+  /** Bytes not yet handed to the kernel at the last heartbeat (see `unflushed`). */
+  unflushedMark: number;
   /** Set when the relay decided to close this socket; the close event then does nothing more. */
   done: boolean;
 }
@@ -468,7 +478,13 @@ class RelayServer implements Relay {
         }
         continue;
       }
-      if (!s.alive) {
+      // Write callbacks fire per batch (Node hands a backlog to the kernel as one writev), so a large backlog shows
+      // no completed write for a long time while the kernel takes it steadily: count that too.
+      const left = unflushed(s.ws);
+      const progressed = s.drained !== s.drainedMark || left < s.unflushedMark;
+      s.drainedMark = s.drained;
+      s.unflushedMark = left;
+      if (!s.alive && !progressed) {
         s.ws.terminate();
         continue;
       }
@@ -510,6 +526,9 @@ class RelayServer implements Relay {
       ws,
       ip,
       alive: true,
+      drained: 0,
+      drainedMark: 0,
+      unflushedMark: 0,
       done: false,
       challenge,
       timer: undefined,
@@ -577,7 +596,10 @@ class RelayServer implements Relay {
       if (!viewer) return this.count("relay_dropped_frames_total", { reason: "unknown_conn" });
       this.count("relay_frames_total", { direction: "to_viewer" });
       this.count("relay_bytes_total", { direction: "to_viewer" }, frame.body.byteLength);
-      viewer.ws.send(frame.body, { binary: true });
+      const bytes = frame.body.byteLength;
+      viewer.ws.send(frame.body, { binary: true }, (error) => {
+        if (!error) viewer.drained += bytes;
+      });
       if (this.overBuffered(viewer)) this.dropViewer(viewer, CLOSE.slowConsumer, true);
       return;
     }
@@ -674,6 +696,9 @@ class RelayServer implements Relay {
       ws,
       ip,
       alive: true,
+      drained: 0,
+      drainedMark: 0,
+      unflushedMark: 0,
       done: false,
       hub,
       // Salted per relay process and per hub: a daemon can rate limit by it, but cannot reverse it or
@@ -911,6 +936,7 @@ class RelayServer implements Relay {
     const i = daemon.acks.findIndex((a) => a.nonce.equals(nonce));
     if (i < 0) return;
     daemon.acked = Math.max(daemon.acked, daemon.acks[i]!.at);
+    daemon.drained = daemon.acked;
     daemon.acks.splice(0, i + 1);
     this.pump(daemon);
     if (daemon.gatedSince !== undefined) this.checkPressure(daemon);
@@ -1054,6 +1080,30 @@ class RelayServer implements Relay {
 
 /** Per (IP, hub), the IP as `limitKey` counts it (an IPv6 /64). */
 const offenderKey = (ip: string, hub: string): string => `${limitKey(ip)} ${hub}`;
+
+/**
+ * Bytes queued on a WebSocket and not yet accepted by the kernel: ws's own buffer, the socket's JS write buffer not
+ * yet handed to libuv, and libuv's write queue, which shrinks as the kernel takes each part of a write. Falls back
+ * to `bufferedAmount` when the socket does not expose those.
+ */
+function unflushed(ws: WebSocket): number {
+  const socket = (
+    ws as unknown as {
+      _socket?: {
+        writableLength: number;
+        _writableState?: { writelen?: number };
+        _handle?: { writeQueueSize?: number };
+      };
+    }
+  )._socket;
+  const queue = socket?._handle?.writeQueueSize;
+  if (!socket || typeof queue !== "number") return ws.bufferedAmount;
+  return (
+    Math.max(0, ws.bufferedAmount - socket.writableLength) +
+    Math.max(0, socket.writableLength - (socket._writableState?.writelen ?? 0)) +
+    queue
+  );
+}
 
 /** Bytes waiting for a daemon socket: the relay's own queue plus what the socket holds. */
 const pending = (daemon: DaemonSession): number => daemon.outboxBytes + daemon.ws.bufferedAmount;
