@@ -33,6 +33,10 @@ export const DEFAULT_LIMITS: Readonly<RelayLimits> = Object.freeze({
   registerTimeoutMs: 10_000,
 });
 
+/** Limits that become a timer delay. Node clamps a delay above 2^31 - 1 ms to 1 ms, so larger values are refused. */
+const TIMER_LIMITS: ReadonlySet<string> = new Set(["pingIntervalMs", "registerTimeoutMs"]);
+export const MAX_TIMER_MS = 2_147_483_647;
+
 export function resolveLimits(overrides: Partial<RelayLimits> = {}): RelayLimits {
   const limits = { ...DEFAULT_LIMITS };
   for (const [key, value] of Object.entries(overrides)) {
@@ -42,6 +46,11 @@ export function resolveLimits(overrides: Partial<RelayLimits> = {}): RelayLimits
     }
     if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
       throw new RelayError("relay.invalid_config", `Limit "${key}" must be a positive integer.`, {
+        details: { key, value },
+      });
+    }
+    if (TIMER_LIMITS.has(key) && value > MAX_TIMER_MS) {
+      throw new RelayError("relay.invalid_config", `Limit "${key}" must be at most ${MAX_TIMER_MS} ms.`, {
         details: { key, value },
       });
     }

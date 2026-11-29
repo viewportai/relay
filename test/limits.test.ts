@@ -33,6 +33,10 @@ describe("limits (wire 6.3)", () => {
     );
     expect(() => resolveLimits({ maxConnections: 1.5 })).toThrow();
     expect(() => resolveLimits({ nope: 1 } as never)).toThrow(/Unknown limit/);
+    // Timer delays past 2^31 - 1 ms would fire after 1 ms in Node: refused.
+    expect(resolveLimits({ pingIntervalMs: 2_147_483_647 }).pingIntervalMs).toBe(2_147_483_647);
+    expect(() => resolveLimits({ pingIntervalMs: 2_147_483_648 })).toThrow(/at most 2147483647/);
+    expect(() => resolveLimits({ registerTimeoutMs: 2 ** 40 })).toThrow(/registerTimeoutMs.*at most/);
     for (const name of ["constructor", "toString", "hasOwnProperty"]) {
       expect(() => resolveLimits({ [name]: 5 } as never)).toThrow(/Unknown limit/);
     }
