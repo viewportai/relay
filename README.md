@@ -9,9 +9,16 @@ encrypted traffic it cannot read. For anyone running agents on machines they wan
 
 Daemons dial out and register a hub with a key proof; viewers attach by hub id; the relay forwards opaque bytes
 between them. From [`examples/ts/route-bytes`](https://github.com/viewportai/relay/blob/main/examples/ts/route-bytes/main.ts) (the daemon and viewer are the
-test fakes from `@viewportai/relay/testing`):
+test fakes from `@viewportai/relay/testing`). Save it as `route-bytes.mts` in a project with `@viewportai/relay` installed
+and run it with `npx tsx route-bytes.mts` (or `node route-bytes.mts` on Node 22.18 or later, which strips types itself):
 
 ```ts example=route-bytes#readme
+import { randomBytes } from "node:crypto";
+import { createRelay, tokenAdmission } from "@viewportai/relay";
+import { connectDaemon, connectViewer } from "@viewportai/relay/testing";
+
+const token = randomBytes(32).toString("hex"); // a fresh random token per run, like `openssl rand -hex 32`
+
 const relay = createRelay({ admission: tokenAdmission({ token }) });
 const { url, origin } = await relay.listen({ port: 0 }); // 127.0.0.1, ephemeral port
 
@@ -29,6 +36,10 @@ console.log(`hub      ${daemon.hub}`);
 console.log(`daemon   conn ${conn} opened (ip_hash ${ipHash.slice(0, 12)}...), got "${frame.body}"`);
 console.log(`viewer   got "${reply.toString()}"`);
 console.log(`stats    ${JSON.stringify(relay.stats())}`);
+
+viewer.close();
+daemon.close();
+await relay.close(); // stops the listener; without it the process stays alive
 ```
 
 Output (the hub id and `ip_hash` differ on every run):
@@ -48,6 +59,8 @@ Install from npm (Node 22 or later):
 npm install -g @viewportai/relay        # the CLI: viewport-relay (pnpm add -g works too)
 viewport-relay --help
 ```
+
+The command is `viewport-relay`. Without installing: `npx -p @viewportai/relay viewport-relay --help`.
 
 ### From source
 
@@ -271,11 +284,6 @@ with the commit it came from (offline, also in CI), and diffs it with `../daemon
 - [DESIGN.md](https://github.com/viewportai/relay/blob/main/DESIGN.md): API, module map, decisions and the registration proof vector
 - [docs.getviewport.com/relay](https://docs.getviewport.com/relay): being updated for this release; some pages still
   describe the older Redis-backed relay, so the in-repo docs above win where they differ
-
-## Background
-
-I started Viewport in early 2026. These packages are the v0.1 rebuild: small, composable pieces for agents that act,
-shaped by what I learned leading an agent platform in production.
 
 ## Status
 

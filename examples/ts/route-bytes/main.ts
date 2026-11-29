@@ -4,13 +4,14 @@
  * ciphertext it cannot read. The daemon and viewer here are the fakes from `@viewportai/relay/testing`.
  */
 import assert from "node:assert/strict";
+
+// #region readme
 import { randomBytes } from "node:crypto";
 import { createRelay, tokenAdmission } from "@viewportai/relay";
 import { connectDaemon, connectViewer } from "@viewportai/relay/testing";
 
 const token = randomBytes(32).toString("hex"); // a fresh random token per run, like `openssl rand -hex 32`
 
-// #region readme
 const relay = createRelay({ admission: tokenAdmission({ token }) });
 const { url, origin } = await relay.listen({ port: 0 }); // 127.0.0.1, ephemeral port
 
@@ -28,10 +29,11 @@ console.log(`hub      ${daemon.hub}`);
 console.log(`daemon   conn ${conn} opened (ip_hash ${ipHash.slice(0, 12)}...), got "${frame.body}"`);
 console.log(`viewer   got "${reply.toString()}"`);
 console.log(`stats    ${JSON.stringify(relay.stats())}`);
+
+viewer.close();
+daemon.close();
+await relay.close(); // stops the listener; without it the process stays alive
 // #endregion
 
 assert.equal(frame.conn, conn);
 assert.equal(reply.toString(), "ciphertext from the daemon");
-viewer.close();
-daemon.close();
-await relay.close();
