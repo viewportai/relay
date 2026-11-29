@@ -92,7 +92,12 @@ Security-relevant limits are listed in [SECURITY.md](SECURITY.md#known-limits). 
 - The vendored wire contract (`spec/vendor/daemon-wire.md`) is pinned to one daemon commit (`a473a5f`, named in its
   header) and only proves the relay's copy matches that commit. The daemon's wire doc has changed since and will
   change again before release; it is re-vendored once at the end, and the check then points at the public daemon.
-- The `Dockerfile` builds in CI (build-only); the container's runtime and health check are not verified.
+- The `Dockerfile` builds in CI (build-only, last run at `1fe361c`); the container's runtime and health check are not
+  verified. The health check follows only environment-variable config: it dials `127.0.0.1` on
+  `VIEWPORT_RELAY_PORT`, over HTTPS when `VIEWPORT_RELAY_TLS_CERT` is set. A relay configured by flags instead
+  (`--port`, `--tls-cert`, `--host`) reports unhealthy, and so does `VIEWPORT_RELAY_HOST=::` wherever that socket
+  does not also accept IPv4 (an IPv6-only container or `net.ipv6.bindv6only=1`). Configure the container with the
+  environment variables.
 - The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
   across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.
 - When a daemon stalls, a viewer whose unread bytes pass its fair share is cut (4013), not paused: viewers must keep

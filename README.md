@@ -42,9 +42,10 @@ stats    {"hubs":1,"daemons":1,"pendingDaemons":0,"viewers":1,"connections":2}
 
 Packages are not on npm yet; install from source:
 
-Node 22.18 or later to build from source (the pinned tsup needs it); on Node 25+, which ships without corepack, run
-`npm i -g corepack` first. The Makefile runs pnpm through corepack, or a `pnpm` on your PATH when there is no
-corepack. The built relay runs on Node 22 or newer.
+Building from source needs a Node release in the pinned tsup's range, `^22.18.0 || ^24.11.0 || >=26.0.0` (Node 22.18
+or later on 22, 24.11 or later on 24, or 26 and later; 23 and 25 are outside it). Node 25 removed corepack, so on
+Node 26 or later run `npm i -g corepack` first. The Makefile runs pnpm through corepack, or a `pnpm` on your PATH
+when there is no corepack. The built relay runs on Node 22 or newer.
 
 ```bash
 git clone https://github.com/viewportai/relay.git && cd relay
@@ -53,8 +54,9 @@ corepack pnpm exec tsup           # builds dist/, including the viewport-relay C
 ```
 
 A [`Dockerfile`](Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`). It
-is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`, whose last run was green; nothing builds
-it on push, and the container's runtime and healthcheck are not verified.
+is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`, last run green at `1fe361c` (the
+`Dockerfile`, `package.json` and lockfile have not changed since); nothing builds it on push, and the container's
+runtime and healthcheck are not verified.
 
 ## Getting started in 5 minutes
 
@@ -73,7 +75,8 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    command-line flags with `ps`.
 
    ```text
-   {"time":"2026-11-27T19:19:27.555Z","level":"info","message":"listening","url":"ws://127.0.0.1:7072","origin":"ws://127.0.0.1:7072"}
+   {"time":"2026-11-29T17:19:27.554Z","level":"info","message":"admission","mode":"shared","shared_token":true,"daemon_tokens":0,"viewer_tokens":0}
+   {"time":"2026-11-29T17:19:27.555Z","level":"info","message":"listening","url":"ws://127.0.0.1:7072","origin":"ws://127.0.0.1:7072"}
    viewport-relay 0.1.0 listening on ws://127.0.0.1:7072 (origin ws://127.0.0.1:7072)
    ```
 
@@ -93,34 +96,53 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
 
    Older Node 22 releases may print a one-line `ExperimentalWarning` about type stripping; it is safe to ignore.
 
-4. Optional, needs the daemon repo: connect a real daemon. In [Viewport Daemon](https://github.com/viewportai/daemon),
-   `connectRelay` registers a daemon's hub on a relay. Its `pair-relay` example pairs a viewer and streams a
-   session through a relay; by default it uses an in-process stand-in, and with these two variables set it uses the
-   relay from step 1 instead. Step 1's single token admits both roles, so whoever holds it can also register
-   daemons and open viewers on your relay; that is fine on loopback, but whenever a token goes into pair links,
-   start the relay with `VIEWPORT_RELAY_DAEMON_TOKENS` and `VIEWPORT_RELAY_VIEWER_TOKENS` instead and put only the
-   viewer token in the links. Unset the shared token first: left exported, it stays valid for both roles beside the
-   lists (the relay warns `shared_token_with_role_tokens` at startup).
-
-   ```bash
-   unset VIEWPORT_RELAY_TOKEN
-   export VIEWPORT_RELAY_DAEMON_TOKENS=$(openssl rand -hex 32) VIEWPORT_RELAY_VIEWER_TOKENS=$(openssl rand -hex 32)
-   node dist/bin.js
-   ```
-
-   This needs the daemon's 0.32 rebuild, which is its default branch from that release onward. Older checkouts
-   have no `examples/ts/pair-relay`; check with `ls examples/ts/pair-relay` after cloning. Clone it next to this
-   repo as `daemon` (where `make contract` looks for it), from the second terminal of step 2:
+4. Optional, needs the daemon repo: connect a real daemon to the relay from step 1. In
+   [Viewport Daemon](https://github.com/viewportai/daemon), `connectRelay` registers a daemon's hub on a relay. Its
+   `pair-relay` example pairs a viewer and streams a session through a relay: with `VIEWPORT_RELAY_URL` and a token
+   set it uses that relay and prints `relay | real relay at <url>`; with neither set it uses an in-process stand-in.
+   Run it from the second terminal of step 2, where `VIEWPORT_RELAY_TOKEN` holds step 1's token, with step 1's
+   relay still running. This needs the daemon's 0.32 rebuild, which is its default branch from that release
+   onward; older checkouts have no `examples/ts/pair-relay`. Clone it next to this repo as `daemon` (where
+   `make contract` looks for it):
 
    ```bash
    cd .. && git clone https://github.com/viewportai/daemon.git daemon && cd daemon
    ls examples/ts/pair-relay          # missing: this checkout predates the 0.32 rebuild
-   corepack pnpm install && corepack pnpm exec tsup   # on Node 25+: npm i -g corepack first
-   VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 corepack pnpm exec tsx examples/ts/pair-relay/main.ts   # token from step 2
+   corepack pnpm install              # on Node 26+: npm i -g corepack first
+   VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 corepack pnpm exec tsx --tsconfig examples/tsconfig.json examples/ts/pair-relay/main.ts
    ```
 
-   The relay from step 1 logs the daemon's hub coming online. With separate tokens, pass `viewerToken` to
-   `connectRelay` so pair links carry the viewer token only.
+   It prints the relay it used, the pairing and the streamed session, and step 1's relay logs the daemon's hub
+   coming online (`hub_online`) and going offline when the example exits.
+
+### Separate daemon and viewer tokens (optional)
+
+Step 1's single token admits both roles, so whoever holds it can also register daemons and open viewers on your
+relay. That is fine on loopback, but whenever a token goes into pair links, run the relay with a daemon token and a
+viewer token instead, and put only the viewer token in the links. This relay replaces step 1's: stop that one first
+(Ctrl-C in its terminal), or give this one another port (`--port 7073`, and that port in the URL below). Start it
+with `VIEWPORT_RELAY_TOKEN` unset: left exported, the shared token stays valid for both roles beside the lists (the
+relay warns `shared_token_with_role_tokens` at startup).
+
+```bash
+unset VIEWPORT_RELAY_TOKEN
+export VIEWPORT_RELAY_DAEMON_TOKENS=$(openssl rand -hex 32) VIEWPORT_RELAY_VIEWER_TOKENS=$(openssl rand -hex 32)
+echo "daemon $VIEWPORT_RELAY_DAEMON_TOKENS viewer $VIEWPORT_RELAY_VIEWER_TOKENS"   # to paste in the daemon's terminal
+node dist/bin.js
+```
+
+The daemon's `pair-relay` example takes either the shared token or both per-role tokens, never both (it exits 2 on
+a mix or a half-set config). Its per-role variables are recent: if `grep -c VIEWPORT_RELAY_DAEMON_TOKEN
+examples/ts/pair-relay/main.ts` prints 0, your checkout takes only `VIEWPORT_RELAY_TOKEN`, so use step 1's shared
+token. In the daemon checkout from step 4:
+
+```bash
+unset VIEWPORT_RELAY_TOKEN
+export VIEWPORT_RELAY_DAEMON_TOKEN='the daemon token' VIEWPORT_RELAY_VIEWER_TOKEN='the viewer token'
+VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 corepack pnpm exec tsx --tsconfig examples/tsconfig.json examples/ts/pair-relay/main.ts
+```
+
+In your own code, pass `viewerToken` to `connectRelay` so pair links carry the viewer token only.
 
 Without `--public-url`, the origin daemons must prove for is the listen address with the host exactly as given:
 `--host localhost` makes it `ws://localhost:7072`, and a daemon dialing `ws://127.0.0.1:7072` is then refused
