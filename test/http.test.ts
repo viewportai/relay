@@ -2,7 +2,7 @@ import { createServer, type Server } from "node:http";
 import net from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
 import { requestPath } from "../src/http.js";
-import { createRelay, openAdmission, type Relay } from "../src/index.js";
+import { createRelay, openAdmission, type Relay, tokenAdmission } from "../src/index.js";
 import { type TestRelay, testRelay } from "../src/testing/index.js";
 import { ADMIN_TOKEN, raw, until } from "./helpers.js";
 
@@ -106,6 +106,18 @@ describe("HTTP (wire 6.4)", () => {
     await withUrl.listen({ port: 0, host: "localhost" });
     await withUrl.close();
     expect(warns).toEqual([]);
+  });
+
+  test("a plain ws:// public URL off loopback warns that tokens travel in cleartext; wss:// and loopback do not", async () => {
+    const warns: string[] = [];
+    const logger = { debug() {}, info() {}, error() {}, warn: (message: string) => warns.push(message) };
+    const admission = tokenAdmission({ token: "test-token-not-a-secret-0123" });
+    for (const publicUrl of ["ws://relay.example", "wss://relay.example", "ws://127.0.0.1:7999", "ws://[::1]:7999"]) {
+      const relay = createRelay({ admission, logger, publicUrl });
+      await relay.listen({ port: 0, host: "127.0.0.1" });
+      await relay.close();
+    }
+    expect(warns).toEqual(["cleartext_public_url"]);
   });
 
   test("listen on IPv6 loopback brackets the host; a busy port rejects", async () => {

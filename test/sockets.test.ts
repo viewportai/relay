@@ -66,7 +66,11 @@ beforeAll(async () => {
 describe("pre-upgrade socket caps", () => {
   // Two peers on one host: the flood from ::1, the honest daemon from 127.0.0.1, both into a dual-stack listener.
   test("idle half-requests from one IP past maxPendingSocketsPerIp are destroyed; an honest daemon still connects", async (ctx) => {
-    if (!ipv6) ctx.skip();
+    // Locally a host without IPv6 loopback skips this; on CI it must run, so a missing ::1 fails it.
+    if (!ipv6) {
+      if (process.env.CI) throw new Error("CI needs IPv6 loopback (::1) for the per-IP socket cap test");
+      ctx.skip();
+    }
     relay = createRelay({
       admission: tokenAdmission({ token: TOKEN }),
       publicUrl: "ws://relay.test",

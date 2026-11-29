@@ -26,7 +26,7 @@ import {
   resolveLimits,
 } from "./limits.js";
 import { type Challenge, createChallenge, relayOrigin, verifyRegister } from "./register.js";
-import { isLoopbackHost, limitKey, sha256, trustedProxyMatcher } from "./security.js";
+import { isLoopbackHost, isLoopbackOrigin, limitKey, sha256, trustedProxyMatcher } from "./security.js";
 import { SocketGuard } from "./sockets.js";
 import { handleUpgrade, SUBPROTOCOL } from "./upgrade.js";
 import { RELAY_VERSION } from "./version.js";
@@ -364,6 +364,13 @@ class RelayServer implements Relay {
       });
     }
     this.publicOrigin ??= relayOrigin(url);
+    if (this.publicOrigin.startsWith("ws://") && !isLoopbackOrigin(this.publicOrigin)) {
+      // Daemons and viewers dialing a plain ws:// URL across a network send their relay token in cleartext.
+      this.logger.warn("cleartext_public_url", {
+        origin: this.publicOrigin,
+        hint: "tokens cross the network unencrypted; use a wss:// public URL (TLS here or at a terminator)",
+      });
+    }
     this.logger.info("listening", { url, origin: this.publicOrigin });
     return { url, port, origin: this.publicOrigin };
   }
