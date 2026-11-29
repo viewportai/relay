@@ -1,7 +1,7 @@
 <!--
 Vendored wire contract. Do not edit; run scripts/refresh-daemon-wire.sh <daemon-checkout>.
 source: viewportai/daemon (m5/refactor)
-commit: 1ddee48e9f8c4c459fa781e29ad87f928aca9dd9
+commit: a473a5fe1c88325b43d1d82b9845197fcb0591e9
 path: docs/reference/wire-protocol.mdx
 Everything after the closing line of this comment is that file, byte for byte.
 -->
@@ -420,7 +420,8 @@ viewport://pair#v=1&k=...&o=...&s=...&r=...&t=...&d=...&n=...
   the handshake `name`, is at most 128 characters with no control, bidi or zero-width format characters. `t` is the relay
   token a viewer presents to the relay, present when `r` is (unless the relay is open); it is an operator credential
   and grants no access to the daemon. The console base URL comes from config
-  (`console_url`, default `http://127.0.0.1:7071`); `viewport://` is for native apps. The CLI prints the link and
+  (`console_url`). Without one the link is `viewport://pair#...`, never an http URL on the daemon's machine, where a
+  sandboxed child could be listening; `viewport://` is also the form for native apps. The CLI prints the link and
   a QR code of it.
 - Before printing, the CLI probes every target (relay reachable and hub admitted, direct URL answering) with a 3
   second budget and prints only reachable ones. If none is reachable, no offer is created and the command fails
@@ -604,6 +605,11 @@ HTTP: `GET /health` returns `{ "ok": true }`. `GET /metrics` (Prometheus) requir
   and sandboxed children cannot reach the home at all. It requires the token and rejects any request with an
   `Origin` header (browsers must use the Direct path). Direct and Relay need no such protection: the viewer
   authenticates the daemon's key in the Noise handshake, so whoever answers on a port proves nothing.
+- The Direct endpoint answers 403 to an upgrade whose `Origin` header is present and not allowed (the origin of
+  `console_url`, `localhost` and `127.0.0.1` interchangeable, plus `allowed_origins`), before the upgrade takes a
+  pending-handshake slot: otherwise any web page could hold the per-address slots for loopback with idle sockets.
+  An upgrade with no `Origin` is not from a browser and is allowed; a loopback one may use 2 slots kept from
+  browser pages and from other addresses.
 - Child processes get a scrubbed environment (no `VIEWPORT_*` variables, nothing that holds a daemon secret such as
   the relay token). The `viewport-daemon` CLI passes only a minimal set (`PATH`, `HOME`, locale, terminal and
   similar) plus names given with `--env-allow`; `claude-code` children also get Claude Code's auth variables.
