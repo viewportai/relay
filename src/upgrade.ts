@@ -101,6 +101,9 @@ function rejectWithClose(
 ): void {
   if (socket.destroyed) return;
   wss.handleUpgrade(req, socket, head, (ws) => {
+    // The peer may still send anything (an unmasked or oversized frame): ws then emits 'error', and an unhandled
+    // 'error' would take the process down. A refused socket has nothing left to say: end it.
+    ws.on("error", () => ws.terminate());
     if (retryAfterMs !== undefined) {
       ws.send(JSON.stringify({ type: "status", code: "relay.rate_limited", retry_after_ms: retryAfterMs }));
     }
