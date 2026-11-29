@@ -252,7 +252,8 @@ export interface TestRelay {
  * plus fake daemons and viewers that speak wire 6. For your tests and as a relay stand-in.
  */
 export async function testRelay(options: RelayOptions & { admission?: Admission } = {}): Promise<TestRelay> {
-  const relay = createRelay({ admission: openAdmission(), ...options });
+  // `admission: undefined` passed explicitly still means open admission here, never the token default.
+  const relay = createRelay({ ...options, admission: options.admission ?? openAdmission() });
   const { url, origin } = await relay.listen({ port: 0, host: "127.0.0.1" });
   const sockets = new Set<WebSocket>();
   const keep = <T extends { ws: WebSocket }>(x: T) => {

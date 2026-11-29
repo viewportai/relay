@@ -296,6 +296,18 @@ describe("tokenAdmission and openAdmission", () => {
     expect(origins).toEqual(["https://app.example"]);
   });
 
+  test("testRelay with admission: undefined still uses open admission, not the token default", async () => {
+    const saved = process.env.VIEWPORT_RELAY_TOKEN;
+    delete process.env.VIEWPORT_RELAY_TOKEN;
+    try {
+      r = await testRelay({ admission: undefined });
+      const viewer = await r.viewer(daemonKey().hub); // no token: only open admission lets it in
+      expect(await viewer.nextStatus()).toBe("relay.hub_offline");
+    } finally {
+      if (saved !== undefined) process.env.VIEWPORT_RELAY_TOKEN = saved;
+    }
+  });
+
   test("listening off loopback needs publicUrl", async () => {
     const relay = createRelay({ admission: tokenAdmission({ token: TOKEN }) });
     await expect(relay.listen({ host: "0.0.0.0", port: 0 })).rejects.toThrow(/publicUrl/);

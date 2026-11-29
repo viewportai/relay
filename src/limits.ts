@@ -23,6 +23,10 @@ export interface RelayLimits {
   maxConnections: number;
   maxConnectionsPerIp: number;
   upgradesPerMinutePerIp: number;
+  /**
+   * At most 30,000: a daemon treats 75 s without hearing from the relay as a dead link, so pings must come at least
+   * twice inside that window, with room for one to be late.
+   */
   pingIntervalMs: number;
   /** How long a daemon socket may take to answer the challenge. */
   registerTimeoutMs: number;
@@ -43,6 +47,8 @@ export const DEFAULT_LIMITS: Readonly<RelayLimits> = Object.freeze({
 /** Limits that become a timer delay. Node clamps a delay above 2^31 - 1 ms to 1 ms, so larger values are refused. */
 const TIMER_LIMITS: ReadonlySet<string> = new Set(["pingIntervalMs", "registerTimeoutMs"]);
 export const MAX_TIMER_MS = 2_147_483_647;
+/** The daemon declares the link dead after 75 s of silence; two pings must fit inside it. */
+export const MAX_PING_INTERVAL_MS = 30_000;
 
 export function resolveLimits(overrides: Partial<RelayLimits> = {}): RelayLimits {
   const limits = { ...DEFAULT_LIMITS };
@@ -55,6 +61,13 @@ export function resolveLimits(overrides: Partial<RelayLimits> = {}): RelayLimits
       throw new RelayError("relay.invalid_config", `Limit "${key}" must be a positive integer.`, {
         details: { key, value },
       });
+    }
+    if (key === "pingIntervalMs" && value > MAX_PING_INTERVAL_MS) {
+      throw new RelayError(
+        "relay.invalid_config",
+        `Limit "pingIntervalMs" must be at most ${MAX_PING_INTERVAL_MS} ms: daemons drop a link silent for 75 s.`,
+        { details: { key, value } },
+      );
     }
     if (TIMER_LIMITS.has(key) && value > MAX_TIMER_MS) {
       throw new RelayError("relay.invalid_config", `Limit "${key}" must be at most ${MAX_TIMER_MS} ms.`, {

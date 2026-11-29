@@ -699,7 +699,7 @@ describe("gated hubs over time", () => {
   // socket (before any gate), and even a healthy peer misses a pong that tight.
   test("paused viewers and a gated daemon outlive missed pings while the gate holds", async () => {
     r = await testRelay({
-      limits: { maxBufferedBytes: 64 * 1024, pingIntervalMs: 3_600_000 },
+      limits: { maxBufferedBytes: 64 * 1024, pingIntervalMs: 30_000 },
       adminToken: ADMIN_TOKEN,
       slowDaemonMs: 30_000,
     });
