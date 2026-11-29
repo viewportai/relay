@@ -223,7 +223,7 @@ class RelayServer implements Relay {
   private readonly logger: Logger;
   private readonly clock: Clock;
   private readonly isTrustedProxy: (ip: string) => boolean;
-  /** Upgrades that passed admission, per (IP key, token), refused later or not (DESIGN 6). */
+  /** Upgrades that passed admission, per (IP key, principal), refused later or not (DESIGN 6). */
   private readonly admitted: FixedWindowRateLimiter;
   /** Upgrades refused before or by admission, per IP key: past it refusals are 4008, then 429 (DESIGN 6). */
   private readonly failed: FixedWindowRateLimiter;

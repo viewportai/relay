@@ -151,7 +151,7 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   relay whose sessions and upgrades in flight already fill `maxConnections`, and an IP key that already has
   `maxPendingSocketsPerIp` upgrades waiting on admission (only a slow custom Admission lets them pile up). (b) Only refusals are rate-limited
   before a session, in one bucket per IP key: spending it changes a refusal's answer to 4008 and then HTTP 429,
-  never whether a token is checked. (c) Every upgrade that passes admission spends a budget per (IP key, token),
+  never whether a token is checked. (c) Every upgrade that passes admission spends a budget per (IP key, principal),
   whether a later step (backoff, a cap, the hub id) refuses it or not. (d) A socket that has not become a session
   is destroyed `headersTimeoutMs + registerTimeoutMs` after it connected, and HTTP responses close their socket.
   (e) A full per-IP pending cap evicts that IP's least advanced pending socket, and a full total cap the least
@@ -183,8 +183,10 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - The upgrade rate (`upgradesPerMinutePerIp`, 120, fixed one-minute windows) is two budgets. Refusals before or by
     admission (bad auth, unknown or wrong-role token, admission error or timeout, the total cap before admission)
     count per IP key; past the limit they are answered 4008 with `retry_after_ms` instead of their own code, and
-    plain HTTP 429 past twice it. Upgrades that pass admission count per (IP key, token digest), refused later or
-    not, with the same 4008 and 429. Neither budget stops a correct token from being checked, so a wrong-token or
+    plain HTTP 429 past twice it. Upgrades that pass admission count per (IP key, principal), refused later or
+    not, with the same 4008 and 429. The principal is what admission returned (`tokenAdmission()`: `daemon-token:<n>`
+    or `viewer-token:<n>`, one per configured token and role; `openAdmission()`: `open`), or "" when it returned
+    none: never the raw token, which a client picks freely when admission ignores it. Neither budget stops a correct token from being checked, so a wrong-token or
     tokenless flood from a shared IP, or a relay restart that forgot every client, never locks a token holder out.
   - Log lines a peer can trigger at will (evicted sockets, failed admissions, failed registrations) are limited to
     one per IP key, or one in all for global events, per minute, with a `suppressed` count; metrics count every one.

@@ -82,6 +82,16 @@ describe("upgrade rate: refusals per IP, admitted upgrades per (IP, token)", () 
     await viewer.online();
   });
 
+  test("under openAdmission, 250 upgrades with a fresh token each share one admitted budget and get rate-limited", async () => {
+    r = await testRelay(); // openAdmission: the token is never checked, so it cannot key the budget
+    const hub = daemonKey().hub;
+    const codes: (string | number)[] = [];
+    for (let i = 0; i < 250; i++) codes.push(await attempt(r.url, hub, `fresh-token-${i}-0123456789abcdef`));
+    expect(codes.slice(0, 120).every((c) => c === "relay.hub_offline")).toBe(true);
+    expect(codes.slice(120, 240).every((c) => c === CLOSE.rateLimited)).toBe(true);
+    expect(codes.slice(240).every((c) => c === "HTTP 429")).toBe(true);
+  });
+
   test("a valid token whose upgrades keep being refused is rate-limited: 4008, then plain 429", async () => {
     r = await testRelay({ admission: tokenAdmission({ daemons: [DAEMON_TOKEN], viewers: [VIEWER_TOKEN] }) });
     /** Codes for `n` dials, run-length encoded: [[code, count], ...]. */

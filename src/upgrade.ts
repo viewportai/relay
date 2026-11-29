@@ -6,7 +6,7 @@ import { CLOSE, CLOSE_REASON } from "./errors.js";
 import { requestPath } from "./http.js";
 import { daemonReservePerIp, type FixedWindowRateLimiter, type RelayLimits } from "./limits.js";
 import { HUB_ID } from "./register.js";
-import { isTokenChars, limitKey, resolveClientIp, sha256 } from "./security.js";
+import { isTokenChars, limitKey, resolveClientIp } from "./security.js";
 
 export const SUBPROTOCOL = "viewport.relay.v1";
 /** `retry_after_ms` sent when a connection cap (not the upgrade rate) refuses a socket. */
@@ -52,8 +52,8 @@ interface UpgradeHost {
   admission: Admission;
   isTrustedProxy: (ip: string) => boolean;
   /**
-   * Upgrades that passed admission, per (IP key, token): every one counts, whether a later step (backoff, a cap,
-   * the hub id) refuses it or not. Only a token holder can spend it, and only its own share on that IP.
+   * Upgrades that passed admission, per (IP key, principal admission returned): every one counts, whether a later
+   * step (backoff, a cap, the hub id) refuses it or not. Only a token holder can spend it, and only its own share.
    */
   admitted: FixedWindowRateLimiter;
   /**
@@ -257,10 +257,10 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
     );
   }
 
-  // Admitted: this upgrade spends the admitted budget of its (IP key, token) now, whatever refuses it below, so a
-  // token holder retrying into backoff or a full cap is slowed like any other client.
-  const tokenId = auth.token === undefined ? "" : sha256(auth.token).toString("base64url");
-  const admitted = host.admitted.hit(`${key}|${tokenId}`, host.now());
+  // Admitted: this upgrade spends the admitted budget of its (IP key, principal) now, whatever refuses it below, so
+  // a token holder retrying into backoff or a full cap is slowed like any other client. Keyed by what admission
+  // verified, never by the raw token: under openAdmission or a token-blind Admission a client picks it freely.
+  const admitted = host.admitted.hit(`${key}|${decision.principal ?? ""}`, host.now());
   if (!admitted.allowed) return limited(admitted, "rate_limited");
 
   // A viewer cut for flooding or not reading waits, longer after each cut past the first, before it may attach to

@@ -1,5 +1,5 @@
 import { RelayError } from "./errors.js";
-import { isLoopbackIp, isLoopbackOrigin, isTokenChars, matchesDigest, sha256 } from "./security.js";
+import { digestIndex, isLoopbackIp, isLoopbackOrigin, isTokenChars, matchesDigest, sha256 } from "./security.js";
 
 export type Role = "daemon" | "viewer";
 
@@ -26,8 +26,12 @@ export interface AdmissionRequest {
 }
 
 export type AdmissionResult =
-  | { ok: true; principal?: string }
-  | { ok: false; code: "relay.unauthorized" | "relay.forbidden" };
+  /**
+   * `principal` names who was admitted. The relay keys the admitted upgrade budget by (IP, principal), so return
+   * one per credential you verified; leave it out when you verified none (every upgrade from that IP then shares
+   * one budget). Never derive it from an unverified token: a client picks those freely.
+   */
+  { ok: true; principal?: string } | { ok: false; code: "relay.unauthorized" | "relay.forbidden" };
 
 /** Decides whether a socket may use the relay at all. It never grants access to a daemon (wire 6.3). */
 export type Admission = (request: AdmissionRequest) => Promise<AdmissionResult>;
@@ -55,7 +59,10 @@ export function checkToken(token: string, where: string): void {
   }
 }
 
-/** Token lists, compared in constant time over SHA-256 digests. Missing or unknown token: unauthorized. */
+/**
+ * Token lists, compared in constant time over SHA-256 digests. Missing or unknown token: unauthorized. The principal
+ * names the role and the token's place in that role's list (`daemon-token:0`, `viewer-token:1`), never the token.
+ */
 export function tokenAdmission(options: TokenAdmissionOptions = {}): Admission {
   const noneGiven = options.token === undefined && options.daemons === undefined && options.viewers === undefined;
   const both = noneGiven ? process.env.VIEWPORT_RELAY_TOKEN || undefined : options.token;
@@ -73,15 +80,16 @@ export function tokenAdmission(options: TokenAdmissionOptions = {}): Admission {
   const digests = { daemon: daemons.map(sha256), viewer: viewers.map(sha256) };
   return async ({ role, token }) => {
     if (token === undefined || !isTokenChars(token)) return { ok: false, code: "relay.unauthorized" };
-    const forRole = matchesDigest(token, digests[role]);
+    const forRole = digestIndex(token, digests[role]);
     const forOther = matchesDigest(token, digests[role === "daemon" ? "viewer" : "daemon"]);
-    if (forRole) return { ok: true, principal: `${role}-token` };
+    if (forRole >= 0) return { ok: true, principal: `${role}-token:${forRole}` };
     return { ok: false, code: forOther ? "relay.forbidden" : "relay.unauthorized" };
   };
 }
 
 /**
- * Admits anyone from a loopback address. For tests and local development; the relay refuses it off loopback.
+ * Admits anyone from a loopback address, as principal `open`: the token is ignored, so every upgrade from loopback
+ * shares one admitted budget. For tests and local development; the relay refuses it off loopback.
  * Refused (`relay.forbidden`): requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP` (behind a reverse
  * proxy on the same host every request comes from loopback; put a proxied relay behind `tokenAdmission()`), and
  * requests carrying a non-loopback `Origin`, including `null` (a web page the user visits must not reach it).

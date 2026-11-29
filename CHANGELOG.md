@@ -21,8 +21,8 @@ Nothing here is published yet.
   requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, or a non-loopback `Origin`; or any custom `Admission` function. Tokens via `Authorization: Bearer` or the browser
   subprotocol form `viewport.relay.v1, auth.<token>`.
 - Limits (wire 6.3 defaults, all overridable): message size, per-socket buffer, connections in total, per IP and
-  per hub, and an upgrade rate in two budgets: refusals per IP, and upgrades that pass admission per IP and token
-  (counted even when a later step refuses them), each answered 4008 and then plain HTTP 429 past twice the limit.
+  per hub, and an upgrade rate in two budgets: refusals per IP, and upgrades that pass admission per IP and the
+  principal admission returned (per token with `tokenAdmission()`, one per IP under `--open`; counted even when a later step refuses them), each answered 4008 and then plain HTTP 429 past twice the limit.
   A correct token always reaches admission, so no flood of wrong or missing tokens locks a token holder out.
   Per-IP limits and backoff count an
   IPv6 client by its /64. A relay-wide buffer budget (`maxRelayBufferedBytes`, 256 MiB) closes the largest holders

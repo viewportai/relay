@@ -192,7 +192,7 @@ describe("tokenAdmission and openAdmission", () => {
       const admission = tokenAdmission();
       expect(await admission({ role: "daemon", token: TOKEN, ip: "1.2.3.4" })).toEqual({
         ok: true,
-        principal: "daemon-token",
+        principal: "daemon-token:0",
       });
       expect(await admission({ role: "viewer", token: undefined, ip: "1.2.3.4" })).toEqual({
         ok: false,

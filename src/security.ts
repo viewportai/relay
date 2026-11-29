@@ -125,9 +125,16 @@ export const sha256 = (value: string): Buffer => createHash("sha256").update(val
  * `timingSafeEqual` and visiting every entry keeps the time independent of the secret and of which entry matched.
  */
 export function matchesDigest(value: string, digests: readonly Buffer[]): boolean {
+  return digestIndex(value, digests) >= 0;
+}
+
+/** The index of the first of `digests` that `value` matches, or -1; visits every entry, as `matchesDigest`. */
+export function digestIndex(value: string, digests: readonly Buffer[]): number {
   const candidate = sha256(value);
-  let found = false;
-  for (const digest of digests) found = timingSafeEqual(candidate, digest) || found;
+  let found = -1;
+  digests.forEach((digest, i) => {
+    if (timingSafeEqual(candidate, digest) && found < 0) found = i;
+  });
   return found;
 }
 

@@ -58,7 +58,7 @@ way to read or alter a channel.
   - A client that connects and then waits before sending anything is indistinguishable from the idle flood and is
     evicted with it.
   - It can spend that IP's refusal budget, so that refusals are answered 4008 or 429 instead of 4001, but a correct
-    token is still always checked. It cannot spend the daemon token's admitted budget, counted per IP and token.
+    token is still always checked. It cannot spend the daemon token's admitted budget, counted per IP and principal.
 - **Shared IPs and source-rewriting forwarders.** Per-IP limits key on the address the relay sees. Clients behind
   one NAT, CGNAT or office egress share one key, and so does everyone behind a TCP forwarder that rewrites the
   source without `X-Forwarded-For`: Docker's userland proxy (`docker-proxy`), a Kubernetes Service without

@@ -174,7 +174,8 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
     correct token is always checked; `tokenAdmission()` costs one
     SHA-256 and a constant-time compare per configured token. Refusals before or by admission (bad or missing token, wrong role, admission error, total
     cap): 120 per one-minute window per IP, then 4008 instead of the refusal's own code, and plain HTTP 429 past
-    twice that. Admitted upgrades: 120 per one-minute window per IP and token, counted whether or not a later step
+    twice that. Admitted upgrades: 120 per one-minute window per IP and principal (with
+    `tokenAdmission()`, per IP and token; under `--open`, one budget per IP), counted whether or not a later step
     (backoff, a cap, the hub id) refuses them, then 4008 and 429 the same way.
   - Sessions: 2,000 in total, 50 per IP (of which viewers may hold 45, keeping a tenth for daemons) and 64
     viewers per hub, refused with 4008. Behind a trusted proxy these
