@@ -10,7 +10,7 @@ import type { WebSocket } from "ws";
 import { openAdmission, tokenAdmission } from "../src/admission.js";
 import { CLOSE } from "../src/errors.js";
 import { OffenderTable } from "../src/limits.js";
-import { createRelay } from "../src/relay.js";
+import { createRelay, MAX_VIEWER_ITEMS } from "../src/relay.js";
 import { connectDaemon, connectViewer, decodeCloseBody, OP, type TestRelay, testRelay } from "../src/testing/index.js";
 import { ADMIN_TOKEN, raw, sleep, until } from "./helpers.js";
 
@@ -747,7 +747,7 @@ describe("gated hubs over time", () => {
 });
 
 // Each queued frame costs the relay a few hundred bytes of heap whatever its payload, so every budget charges it at
-// least 256 bytes, a daemon socket holds a bounded number of frames, and only pongs echoing a nonce the relay sent
+// least 1,024 bytes, a daemon socket holds a bounded number of frames, and only pongs echoing a nonce the relay sent
 // prove a daemon alive. Before this, a token holder pairing a daemon that stopped reading (but sent pongs of its own)
 // with its own viewer sending 1-byte messages grew the heap without limit while the counted bytes stayed small.
 describe("tiny messages and unsolicited pongs", () => {
@@ -809,8 +809,8 @@ describe("tiny messages and unsolicited pongs", () => {
     expect(m.get("relay_slow_daemons_total")).toBe(1);
     expect(peakItems).toBeGreaterThan(4_096);
     expect(peakItems).toBeLessThanOrEqual(16_384);
-    // Every queued frame was charged at least 256 bytes, and the relay-wide count stayed within the budget's bound.
-    expect(chargedAtPeak).toBeGreaterThanOrEqual(256 * peakItems);
+    // Every queued frame was charged at least 1,024 bytes, and the relay-wide count stayed within the budget's bound.
+    expect(chargedAtPeak).toBeGreaterThanOrEqual(1_024 * peakItems);
     expect(peakTotal).toBeLessThanOrEqual(2 * budget);
     socket(daemon.ws).resume();
     await until(() => daemonCode !== undefined, 10_000);
@@ -840,10 +840,10 @@ describe("tiny messages and unsolicited pongs", () => {
       void daemon.closed.then((c) => {
         daemonCode = c.code;
       });
-      // 5,000 one-byte messages: charged 256 bytes each, they fill the 1 MiB unacked window (4,096 frames) but stay
-      // far under the gate (8,192 frames, twice the 4 MiB budget).
+      // 3,000 one-byte messages: charged 1,024 bytes each, they fill the 1 MiB unacked window (1,024 frames) but stay
+      // under the 4 MiB budget, far under the gate (8,192 frames, twice the budget).
       const one = Buffer.from([0x03]);
-      for (let i = 0; i < 5_000; i++) viewer.send(one);
+      for (let i = 0; i < 3_000; i++) viewer.send(one);
       await until(() => daemonItems() > 0 && daemonItems() < 8_192, 5_000);
       const filled = Date.now();
       await until(() => daemonCode !== undefined, slowDaemonMs + 5_000);
@@ -894,5 +894,60 @@ describe("tiny messages and unsolicited pongs", () => {
       clearInterval(pongs);
       socket(silent.ws).resume();
     }
+  }, 30_000);
+  /** The relay's view of its only viewer session. */
+  const viewerSession = () =>
+    [...internals().sessions].find((s) => s.kind === "viewer") as unknown as
+      | { outItems: number; outbox: unknown[]; socketItems: number }
+      | undefined;
+
+  test("a viewer that reads nothing is cut past MAX_VIEWER_ITEMS queued messages, under a byte budget it never reaches", async () => {
+    r = await testRelay({ adminToken: ADMIN_TOKEN, limits: { maxBufferedBytes: 256 * 1024 * 1024 } });
+    const daemon = await r.daemon();
+    const viewer = await r.viewer(daemon.hub);
+    await viewer.online();
+    viewer.send(Buffer.of(1));
+    const { conn } = await daemon.nextOpen();
+    socket(viewer.ws).pause();
+    // Fill the kernel buffers first: until then each tiny message leaves the relay at once.
+    const big = Buffer.alloc(60_000, 7);
+    for (let i = 0; i < 100; i++) daemon.send(conn, big);
+    await until(() => (viewerSession()?.outbox.length ?? 0) > 0, 5_000);
+    const one = Buffer.of(0x03);
+    let peak = 0;
+    for (let batch = 0; batch < 40 && r.relay.stats().viewers === 1; batch++) {
+      for (let i = 0; i < 1_000; i++) daemon.send(conn, one);
+      await sleep(5);
+      peak = Math.max(peak, viewerSession()?.outItems ?? 0);
+    }
+    await until(() => r.relay.stats().viewers === 0, 5_000);
+    expect(peak).toBeGreaterThan(MAX_VIEWER_ITEMS / 2);
+    expect(peak).toBeLessThanOrEqual(MAX_VIEWER_ITEMS + 1);
+    expect((await metrics()).get('relay_cuts_total{reason="slow_consumer"}')).toBe(1);
+    expect(r.relay.stats().daemons).toBe(1);
+    // The relay hands a viewer socket only a few messages at a time; the rest waits in its own queue.
+    socket(viewer.ws).resume();
+  }, 30_000);
+
+  test("messages queued for a viewer still reach it, in order, ahead of the daemon's channel close", async () => {
+    r = await testRelay({ limits: { maxBufferedBytes: 64 * 1024 * 1024 } });
+    const daemon = await r.daemon();
+    const viewer = await r.viewer(daemon.hub);
+    await viewer.online();
+    viewer.send(Buffer.of(1));
+    const { conn } = await daemon.nextOpen();
+    socket(viewer.ws).pause();
+    // Fill the kernel buffers so the small messages after them wait in the relay's queue.
+    const big = Buffer.alloc(60_000, 7);
+    for (let i = 0; i < 100; i++) daemon.send(conn, big);
+    for (let i = 0; i < 500; i++) daemon.send(conn, Buffer.from(`m${i}`));
+    await until(() => (viewerSession()?.outbox.length ?? 0) > 0, 5_000);
+    expect(viewerSession()!.socketItems).toBeLessThanOrEqual(8);
+    daemon.closeConn(conn, 4321, "done here");
+    await sleep(50);
+    socket(viewer.ws).resume();
+    for (let i = 0; i < 100; i++) expect((await viewer.next()).byteLength).toBe(60_000);
+    for (let i = 0; i < 500; i++) expect((await viewer.next()).toString()).toBe(`m${i}`);
+    expect(await viewer.closed).toMatchObject({ code: CLOSE.channelClosed, reason: "done here" });
   }, 30_000);
 });

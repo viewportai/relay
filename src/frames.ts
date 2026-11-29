@@ -14,8 +14,12 @@ interface Frame {
   body: Buffer;
 }
 
+/**
+ * The frame gets its own memory (never Node's shared 8 KiB pool): a frame can sit in a daemon's queue for long, and
+ * a small pooled frame would keep the whole pool slab alive however little of it the frame uses.
+ */
 export function encodeFrame(op: Op, conn: number, body: Uint8Array): Buffer {
-  const out = Buffer.allocUnsafe(FRAME_HEADER_BYTES + body.byteLength);
+  const out = Buffer.allocUnsafeSlow(FRAME_HEADER_BYTES + body.byteLength);
   out[0] = op;
   out.writeUInt32BE(conn, 1);
   out.set(body, FRAME_HEADER_BYTES);

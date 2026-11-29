@@ -222,9 +222,11 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
     through a 64 KiB write window with at most 1 MiB unread (each window acked by a ping the daemon answers), so it
     shows on TCP and TLS alike, whatever the kernel buffers. A daemon that fills that window and acks nothing for
     10 s is closed (4013) whether held back or not, and only pongs echoing the relay's own ping nonces count.
-  - Every buffer budget charges each message at least 256 bytes, so a flood of tiny messages is counted at what it
-    costs in memory, and a daemon socket holds at most 16,384 frames (held back past 8,192). Empty data messages
-    are dropped.
+  - Every buffer budget charges each message at least 1,024 bytes, at least what a queued message is measured to
+    cost in memory, so a flood of tiny messages is counted at what it costs. A daemon socket holds at most 16,384
+    frames (held back past 8,192) and a viewer socket at most 16,384 messages. Empty data messages are dropped. The
+    process needs about twice `maxRelayBufferedBytes` plus 75 KiB per session
+    ([SECURITY.md](SECURITY.md#known-limits)).
   - A viewer cut for not reading backs off per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
 - **Known limits.** The per-IP caps do not bound a holder of an IPv6 /48 or a distributed flood. A process on the
   daemon's own host shares its IP: idle sockets from it cannot evict a daemon that has started talking, but one that

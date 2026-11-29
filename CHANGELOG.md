@@ -57,10 +57,16 @@ Nothing here is published yet.
 
 ### Security
 
-- Buffer budgets charge each queued or held message at least 256 bytes (per viewer, per daemon socket and
-  relay-wide), and a daemon socket holds at most 16,384 frames (held back past 8,192, closed with 4013 past
-  16,384). Before, a token holder pairing a daemon that stopped reading with its own viewer sending 1-byte messages
-  grew the heap until the process aborted while `relay_buffered_bytes` read under 40 MB.
+- Buffer budgets charge each queued or held message at least 1,024 bytes (per viewer, per daemon socket and
+  relay-wide), at least the measured memory cost of a queued 1-byte message (about 450 bytes, checked by
+  `test/item-cost.test.ts`). A daemon socket holds at most 16,384 frames (held back past 8,192, closed with 4013
+  past 16,384), and a viewer socket at most 16,384 messages (closed with 4013 past it). Before, a token holder
+  pairing a daemon that stopped reading with its own viewer sending 1-byte messages grew the heap until the process
+  aborted while `relay_buffered_bytes` read under 40 MB.
+- Every queued message has memory of its own. Messages to viewers and held messages were views into ws's socket
+  read chunk, so a daemon interleaving 1-byte messages to a viewer that reads nothing with large ones to another
+  kept a 30 KiB chunk alive per message charged 256 bytes. Viewer messages are now copied, daemon frames allocated
+  outside Node's shared Buffer pool, and a viewer socket is handed at most 8 messages at a time.
 - Zero-length data messages are dropped, from viewers and in daemon `data` frames, and counted in
   `relay_dropped_frames_total{reason="empty"}`: every L2 message starts with a tag byte (wire 4.1), so an empty
   one is never valid, and forwarding it only cost the relay a queue entry.

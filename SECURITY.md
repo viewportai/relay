@@ -97,6 +97,19 @@ way to read or alter a channel.
 - **The relay-wide budget is approximate.** `maxRelayBufferedBytes` counts each socket's send buffer and held
   messages, not ws's buffer for a message still arriving in fragments (up to `maxMessageBytes` per socket), and it is
   checked every 250 ms and at each upgrade, so memory can overshoot it between checks.
+- **The process needs more memory than the budget it counts.** Each queued message is charged its size or 1,024
+  bytes, whichever is larger. `test/item-cost.test.ts` measures what one queued 1-byte message really costs (V8 heap
+  plus Buffer memory, toward a viewer, toward a daemon, and interleaved with other traffic so it shares a socket read
+  chunk or a Buffer pool slab) and requires the charge to cover it: on Node 22 it measures about 450 bytes, so the
+  live memory of queued messages stays under the count. What the count leaves out: memory V8 and the allocator
+  keep after it is freed, each session's fixed cost (ws and TLS state; about 75 KiB measured with both ends of a
+  connection in one process, so less for the relay alone), kernel socket buffers, and up to 8 frame headers per
+  viewer socket held in Node's 8 KiB Buffer pool slabs while its writes are stuck (up to 64 KiB a viewer). Measured
+  on Node 22 at the default limits, 1-byte messages to 45 viewers that read nothing (from one IP) peaked at 221 MB
+  resident with 109 MiB counted (live heap plus Buffers 121 MB, clients included). So give the process about twice
+  `maxRelayBufferedBytes` plus 75 KiB per session at `maxConnections`: with the defaults (256 MiB, 2,000 sessions),
+  about 700 MiB, for example a 1 GiB container limit. Below that, the relay-wide budget does not keep it from
+  running out of memory.
 - **A plain `ws://` public URL sends tokens in cleartext.** Off loopback, daemons and viewers dialing a `ws://` URL
   send their relay token unencrypted. The relay warns at startup (`cleartext_public_url`); use `wss://`, with TLS on
   the relay (`--tls-cert`, `--tls-key`) or at a terminator in front of it.

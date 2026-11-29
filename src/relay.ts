@@ -146,6 +146,20 @@ interface ViewerSession extends Session {
   heldBytes: number;
   /** Charged bytes of messages sent to this viewer and not yet handed to the kernel (see `charge`). */
   outBytes: number;
+  /** Messages sent to this viewer and not yet handed to the kernel; past `MAX_VIEWER_ITEMS` it is cut. */
+  outItems: number;
+  /** Messages for this viewer not yet handed to its socket, in order (see `VIEWER_SOCKET_ITEMS`). */
+  outbox: ViewerItem[];
+  /** Messages and charged bytes handed to the socket whose writes have not completed. */
+  socketItems: number;
+  socketBytes: number;
+}
+
+interface ViewerItem {
+  data: Buffer;
+  text: boolean;
+  cost: number;
+  written: (() => void) | undefined;
 }
 
 interface DaemonSession extends Session {
@@ -230,16 +244,44 @@ const BEAT_TAG = 0x68;
  * The least a queued message is charged in every buffer budget, whatever its size: each one costs the relay a
  * Buffer, a queue entry and a write request, a few hundred bytes of heap even when its payload is one byte.
  * Charging the payload alone let a flood of tiny messages grow the heap far past the budgets it was counted against.
+ * `test/item-cost.test.ts` measures the real cost (heap plus buffer memory per queued 1-byte message, in each
+ * direction) in a child process and requires this to be at least that.
  */
-const ITEM_COST = 256;
+export const ITEM_COST = 1024;
 /**
  * Frames queued for one daemon socket (the relay's queue plus writes not yet completed) at most. Past half of it the
  * hub is gated as at twice the byte budget; past all of it the daemon is closed with relay.slow_consumer. Fixed, so
  * a large `maxBufferedBytes` cannot let millions of small frames pile up.
  */
-const MAX_DAEMON_ITEMS = 16_384;
+export const MAX_DAEMON_ITEMS = 16_384;
+/**
+ * Messages queued for one viewer socket and not yet handed to the kernel at most; past it the viewer is closed with
+ * relay.slow_consumer, as past `maxBufferedBytes`. Fixed for the same reason as `MAX_DAEMON_ITEMS`.
+ */
+export const MAX_VIEWER_ITEMS = 16_384;
+/**
+ * Messages handed to one viewer socket at once (and at most `SEND_WINDOW` charged bytes); the rest waits in the
+ * relay's own queue. ws allocates each frame header from Node's shared 8 KiB pool and keeps it until the write
+ * completes, so a message stuck in the socket can hold a whole pool slab; this bounds that to a few slabs a viewer.
+ */
+const VIEWER_SOCKET_ITEMS = 8;
 /** Bytes a message of `n` bytes is charged against the buffer budgets. */
 const charge = (n: number): number => Math.max(n, ITEM_COST);
+/**
+ * `data` in memory of its own. ws hands over messages as views into the socket's read chunk (up to 64 KiB) and
+ * small Buffers come from Node's shared pool: a queued 1-byte view would keep that whole chunk or pool slab alive.
+ */
+const own = (data: Buffer): Buffer => {
+  if (data.byteOffset === 0 && data.buffer.byteLength === data.byteLength) return data;
+  const out = Buffer.allocUnsafeSlow(data.byteLength);
+  data.copy(out);
+  return out;
+};
+const ownText = (text: string): Buffer => {
+  const out = Buffer.allocUnsafeSlow(Buffer.byteLength(text));
+  out.write(text);
+  return out;
+};
 
 const silent: Logger = { debug() {}, info() {}, warn() {}, error() {} };
 const status = (code: string) => JSON.stringify({ type: "status", code });
@@ -591,11 +633,26 @@ class RelayServer implements Relay {
     if (session.kind === "viewer") decrement(this.perIpViewers, key);
   }
 
-  private closeSocket(session: Session, code: number, reason?: string): void {
+  private closeSocket(session: DaemonSession | ViewerSession, code: number, reason?: string): void {
+    if (session.kind === "viewer") {
+      const viewer = session;
+      // What the viewer was sent still reaches it ahead of the close frame, unless it is cut for not reading.
+      if (code === CLOSE.slowConsumer) this.dropOutbox(viewer);
+      else this.pumpViewer(viewer, true);
+    }
     session.done = true;
     session.ws.close(code, clipReason(reason ?? CLOSE_REASON[code] ?? ""));
     // A slow or silent peer may never answer the close; do not hold its slot.
     setTimeout(() => session.ws.terminate(), 2_000).unref();
+  }
+
+  /** Forget a viewer's queued messages (not those already in its socket). */
+  private dropOutbox(viewer: ViewerSession): void {
+    for (const item of viewer.outbox) {
+      viewer.outBytes -= item.cost;
+      viewer.outItems--;
+    }
+    viewer.outbox = [];
   }
 
   private heartbeat(): void {
@@ -659,19 +716,49 @@ class RelayServer implements Relay {
     if (!hub.daemon && hub.viewers.size === 0 && this.hubs.get(hub.id) === hub) this.hubs.delete(hub.id);
   }
 
-  /** True when the viewer socket is over its buffer limit; it is then closed with `relay.slow_consumer`. */
+  /**
+   * True when the viewer socket is over its buffer limit or holds more than `MAX_VIEWER_ITEMS` messages; it is then
+   * closed with `relay.slow_consumer`.
+   */
   private overBuffered(viewer: ViewerSession): boolean {
-    return Math.max(viewer.ws.bufferedAmount, viewer.outBytes) > this.limits.maxBufferedBytes;
+    return (
+      Math.max(viewer.ws.bufferedAmount, viewer.outBytes) > this.limits.maxBufferedBytes ||
+      viewer.outItems > MAX_VIEWER_ITEMS
+    );
   }
 
-  /** Send to a viewer, charging the message (see `charge`) until its write completes. */
+  /**
+   * Send to a viewer (copied out of shared memory, see `own`), charging it (see `charge`) until its write completes.
+   * Queued in order; `pumpViewer` hands the socket a few at a time.
+   */
   private toViewer(viewer: ViewerSession, data: Buffer | string, written?: () => void): void {
-    const cost = charge(typeof data === "string" ? Buffer.byteLength(data) : data.byteLength);
+    const text = typeof data === "string";
+    const bytes = text ? ownText(data) : own(data);
+    const cost = charge(bytes.byteLength);
     viewer.outBytes += cost;
-    viewer.ws.send(data, { binary: typeof data !== "string" }, (error) => {
-      viewer.outBytes -= cost;
-      if (!error) written?.();
-    });
+    viewer.outItems++;
+    viewer.outbox.push({ data: bytes, text, cost, written });
+    this.pumpViewer(viewer);
+  }
+
+  /** Hand queued messages to the viewer socket while fewer than `VIEWER_SOCKET_ITEMS` (and `SEND_WINDOW`) are in it. */
+  private pumpViewer(viewer: ViewerSession, all = false): void {
+    while (
+      viewer.outbox.length > 0 &&
+      (all || (!viewer.done && viewer.socketItems < VIEWER_SOCKET_ITEMS && viewer.socketBytes < SEND_WINDOW))
+    ) {
+      const { data, text, cost, written } = viewer.outbox.shift()!;
+      viewer.socketItems++;
+      viewer.socketBytes += cost;
+      viewer.ws.send(data, { binary: !text }, (error) => {
+        viewer.socketItems--;
+        viewer.socketBytes -= cost;
+        viewer.outBytes -= cost;
+        viewer.outItems--;
+        if (!error) written?.();
+        this.pumpViewer(viewer);
+      });
+    }
   }
 
   // ── daemons (wire 6.1) ─────────────────────────────────────────────────────
@@ -891,6 +978,10 @@ class RelayServer implements Relay {
       held: [],
       heldBytes: 0,
       outBytes: 0,
+      outItems: 0,
+      outbox: [],
+      socketItems: 0,
+      socketBytes: 0,
     };
     this.track(session);
     hub.viewers.add(session);
@@ -937,7 +1028,7 @@ class RelayServer implements Relay {
    * already parsed). Kept in order for the drain; a viewer holding more than two of the largest messages is cut.
    */
   private hold(daemon: DaemonSession, session: ViewerSession, data: Buffer): void {
-    session.held.push(data);
+    session.held.push(own(data));
     session.heldBytes += charge(data.byteLength);
     if (session.heldBytes > 2 * this.limits.maxMessageBytes) {
       this.count("relay_dropped_frames_total", { reason: "held_overflow" });

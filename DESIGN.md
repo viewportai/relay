@@ -220,12 +220,20 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - A viewer closed by the relay-wide buffer budget gets 4013 but no backoff strike: the relay being over budget
     says nothing about that viewer.
   - Buffer limit applies to each socket. A slow viewer socket is closed with 4013.
-  - Every budget (per viewer, per daemon socket, relay-wide) charges each queued or held message at least 256
-    bytes, whatever its payload: a message costs the relay a Buffer, a queue entry and a write request, a few
-    hundred bytes of heap, and counting payload bytes alone let a flood of 1-byte messages grow the heap far past
-    budgets that read under 40 MB. A daemon socket also holds at most 16,384 frames (queue plus writes not yet
-    complete): past 8,192 it is gated as at twice the byte budget, past 16,384 closed with 4013, so a large
-    `maxBufferedBytes` cannot admit millions of tiny frames. An empty data message (from a viewer or in a daemon
+  - Every budget (per viewer, per daemon socket, relay-wide) charges each queued or held message at least 1,024
+    bytes (`ITEM_COST`), whatever its payload: a message costs the relay a Buffer, a queue entry and a write
+    request, and counting payload bytes alone let a flood of 1-byte messages grow the heap far past budgets that
+    read under 40 MB. `test/item-cost.test.ts` measures the real cost of a queued 1-byte message in a child process
+    (about 450 bytes of heap and Buffer memory on Node 22, in every direction) and requires `ITEM_COST` to cover it.
+    Every message the relay queues has memory of its own: ws hands messages over as views into the socket's read
+    chunk (up to 64 KiB), and Node's small Buffers share 8 KiB pool slabs, so a queued 1-byte view kept a whole
+    chunk alive (measured at 30 KiB a message before the copy). Daemon frames are allocated unpooled; viewer
+    messages and held messages are copied out. A viewer socket is handed at most 8 messages (and 64 KiB charged) at
+    a time, the rest waiting in the relay's own queue, because ws takes each frame header from the shared pool and
+    keeps it until the write completes. A daemon socket holds at most 16,384 frames (queue plus writes not yet
+    complete): past 8,192 it is gated as at twice the byte budget, past 16,384 closed with 4013; a viewer at most
+    16,384 messages, past which it is closed with 4013. So a large `maxBufferedBytes` cannot admit millions of tiny
+    frames. An empty data message (from a viewer or in a daemon
     `data` frame) is dropped: every L2 message starts with a tag byte (wire 4.1), and the relay checks only length.
   - A relay-wide budget, `maxRelayBufferedBytes` (256 MiB), covers every socket's buffer, daemon queues and held
     messages together, checked every 250 ms and on each upgrade. Past it the largest holders are closed with 4013

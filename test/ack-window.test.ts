@@ -125,6 +125,10 @@ function setup(sock: ReturnType<typeof fakeDaemonSocket>, clock: { now: number }
     held: [],
     heldBytes: 0,
     outBytes: 0,
+    outItems: 0,
+    outbox: [],
+    socketItems: 0,
+    socketBytes: 0,
   };
   hub.viewers.add(viewer);
   daemon.conns.set(1, viewer);
@@ -277,7 +281,7 @@ describe("acked write window", () => {
     expect(daemon.done).toBe(false);
   });
 
-  // The flood that crashed the relay: 1-byte messages to a daemon that reads nothing. Each frame is charged 256
+  // The flood that crashed the relay: 1-byte messages to a daemon that reads nothing. Each frame is charged 1,024
   // bytes, so the frame cap gates the hub (8,192 frames) long before twice the byte budget, the paused viewer's held
   // messages overflow and it is cut, and every count the budgets use includes the per-frame charge.
   test("1-byte messages to a daemon that reads nothing are charged per frame, gated, and the flooder cut", () => {
@@ -293,7 +297,7 @@ describe("acked write window", () => {
       sent++;
       const items = daemon.outbox.length + daemon.socketItems;
       const charged = internals.holding(daemon) + internals.holding(viewer);
-      expect(charged).toBeGreaterThanOrEqual(256 * (items + viewer.held.length));
+      expect(charged).toBeGreaterThanOrEqual(1_024 * (items + viewer.held.length));
       peakItems = Math.max(peakItems, items);
       peakCharged = Math.max(peakCharged, charged);
     }
@@ -304,7 +308,7 @@ describe("acked write window", () => {
     // The frame that crossed the gate, then the close frame for the cut viewer.
     expect(peakItems).toBeLessThanOrEqual(8_192 + 2);
     // Two maximum messages of held traffic on top of the queue, and the queue at the frame cap's gate.
-    expect(peakCharged).toBeLessThanOrEqual(256 * (8_192 + 2) + 2 * 65_600 + 256);
+    expect(peakCharged).toBeLessThanOrEqual(1_024 * (8_192 + 2) + 2 * 65_600 + 1_024);
   });
 
   // A daemon socket never holds more than MAX_DAEMON_ITEMS frames: control frames queued while gated count too.
