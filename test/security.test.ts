@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { clipReason, decodeCloseBody, decodeFrame, encodeCloseBody, encodeFrame, OP } from "../src/frames.js";
 import {
+  hopAddress,
   isLoopbackHost,
   isTokenChars,
   matchesDigest,
@@ -17,6 +18,17 @@ describe("client IP resolution", () => {
     expect(resolveClientIp("203.0.113.9", "1.2.3.4", trusted)).toBe("203.0.113.9");
     expect(resolveClientIp("::ffff:203.0.113.9", undefined, trusted)).toBe("203.0.113.9");
     expect(resolveClientIp(undefined, undefined, trusted)).toBe("unknown");
+  });
+
+  test("X-Forwarded-For hops lose the port and brackets some proxies add", () => {
+    expect(hopAddress("[2001:db8::1]:443")).toBe("2001:db8::1");
+    expect(hopAddress("[2001:db8::1]")).toBe("2001:db8::1");
+    expect(hopAddress(" 203.0.113.9:8080 ")).toBe("203.0.113.9");
+    expect(hopAddress("2001:db8::1")).toBe("2001:db8::1"); // bare IPv6: its colons are not a port
+    expect(hopAddress("[::ffff:203.0.113.9]:1")).toBe("203.0.113.9");
+    expect(resolveClientIp("10.1.2.3", "203.0.113.9:5000", trusted)).toBe("203.0.113.9");
+    expect(resolveClientIp("10.1.2.3", "[2001:db8::7]:443, 10.0.0.2:80", trusted)).toBe("2001:db8::7");
+    expect(resolveClientIp("10.1.2.3", "1.2.3.4, [fd00::1]:443", trusted)).toBe("1.2.3.4"); // trusted hop skipped
   });
 
   test("from a trusted proxy, the rightmost untrusted hop is the client (a client cannot pick its IP)", () => {

@@ -84,10 +84,20 @@ export function trustedProxyMatcher(entries: readonly string[]): (ip: string) =>
   };
 }
 
+/** An `X-Forwarded-For` hop without the port and brackets some proxies add: `[2001:db8::1]:443`, `203.0.113.9:80`. */
+export function hopAddress(hop: string): string {
+  const h = hop.trim();
+  const bracketed = /^\[([^\]]*)\](?::\d+)?$/.exec(h);
+  if (bracketed) return normalizeIp(bracketed[1]!);
+  const v4Port = /^(\d{1,3}(?:\.\d{1,3}){3}):\d+$/.exec(h);
+  return normalizeIp(v4Port ? v4Port[1]! : h);
+}
+
 /**
  * The client IP. `X-Forwarded-For` is honoured only when the socket peer is a trusted proxy, and then walked from
  * the right: the first hop that is not itself a trusted proxy is the client. Taking the leftmost entry instead
- * would let a client pick its own IP, and with it its rate limit bucket.
+ * would let a client pick its own IP, and with it its rate limit bucket. Only `X-Forwarded-For` is read; `Forwarded`
+ * and `X-Real-IP` are not.
  */
 export function resolveClientIp(
   remoteAddress: string | undefined,
@@ -98,7 +108,7 @@ export function resolveClientIp(
   if (!isTrusted(remote) || forwardedFor === undefined) return remote;
   const hops = (Array.isArray(forwardedFor) ? forwardedFor.join(",") : forwardedFor)
     .split(",")
-    .map((hop) => normalizeIp(hop))
+    .map((hop) => hopAddress(hop))
     .filter((hop) => hop.length > 0);
   for (let i = hops.length - 1; i >= 0; i--) {
     const hop = hops[i]!;

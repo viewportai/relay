@@ -111,7 +111,8 @@ To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://re
 binds every registration proof ([`listen-modes`](examples/ts/listen-modes/main.ts) shows the same from the
 API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
 
-Behind a reverse proxy or load balancer, pass its address to `--trusted-proxy` (IPs or CIDRs). Without it the relay
+Behind a reverse proxy or load balancer, pass its address to `--trusted-proxy` (IPs or CIDRs), and have it set
+`X-Forwarded-For`: that is the only header read for the client address (`Forwarded` and `X-Real-IP` are not). Without it the relay
 sees every client as the proxy's address, so the per-IP limits (50 connections, 120 upgrades a minute, backoff)
 silently become one shared limit for everyone. The relay logs `proxy_headers_untrusted` once when `X-Forwarded-For`
 or `X-Real-IP` arrives from a peer that is not a trusted proxy.

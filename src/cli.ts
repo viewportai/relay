@@ -20,6 +20,7 @@ Usage: viewport-relay [options]
   --public-url <url>     the URL daemons dial (wss://...)     VIEWPORT_RELAY_PUBLIC_URL
   --admin-token <t>      enables GET /metrics                 VIEWPORT_RELAY_ADMIN_TOKEN
   --trusted-proxy <ip>   honour X-Forwarded-For (repeatable)  VIEWPORT_RELAY_TRUSTED_PROXIES
+                         from this peer; only X-Forwarded-For is read, not Forwarded or X-Real-IP
   --tls-cert <file>      serve wss:// directly                VIEWPORT_RELAY_TLS_CERT
   --tls-key <file>                                            VIEWPORT_RELAY_TLS_KEY
   --limit <name=value>   override a limit (repeatable)        VIEWPORT_RELAY_<SNAKE_CASE_NAME>, e.g. VIEWPORT_RELAY_MAX_MESSAGE_BYTES
