@@ -77,9 +77,10 @@ way to read or alter a channel.
   configured token, and at most 16 upgrades from one IP (`maxPendingSocketsPerIp`) wait on admission at once;
   past that they are refused 4008 before admission, which only a slow custom `Admission` makes reachable. Tokens of at least 16
   random characters (`openssl rand -hex 32` gives 64) make guessing hopeless at any rate. The relay refuses tokens
-  that are visibly not random (fewer distinct characters than min(8, length / 4), or characters stepping by a
-  constant, like `aaaa...` or `abcd...`), but it cannot measure entropy: a token typed or derived from a word passes
-  these checks and is still guessable. Generate tokens. A custom `Admission` runs
+  that are visibly not random (fewer distinct characters than min(8, length / 4), characters stepping by a
+  constant, like `aaaa...` or `abcd...`, or a run of 10 or more consecutive hex digits making up half the token or
+  more, like `0123456789abcdef`), and the literal tokens the relay's and the daemon's examples once published, but
+  it cannot measure entropy: a token typed or derived from a word passes these checks and is still guessable. Generate tokens. A custom `Admission` runs
   for every such upgrade too: keep it as cheap, or cache its answers.
 - **Distributed floods fill the global caps.** Per-IP caps do not stop many IPs from filling the 2,000 session cap,
   after which honest daemons and viewers are refused until the flood stops, or from churning the 512 sockets allowed

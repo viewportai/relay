@@ -39,8 +39,8 @@ export type Admission = (request: AdmissionRequest) => Promise<AdmissionResult>;
 const OPEN = Symbol.for("viewport.relay.openAdmission");
 const MIN_TOKEN_CHARS = 16;
 /**
- * Tokens this repo's examples once hardcoded. They pass every other check, and anything published gets copied into
- * real configs, so they are refused by name. The examples now generate their tokens per run.
+ * Tokens this repo's examples, and the daemon repo's docs and examples, once hardcoded. Anything published gets
+ * copied into real configs, so they are refused by name. The relay's examples now generate their tokens per run.
  */
 const PUBLISHED_EXAMPLE_TOKENS: ReadonlySet<string> = new Set([
   "example-token-0123456789abcdef",
@@ -48,7 +48,13 @@ const PUBLISHED_EXAMPLE_TOKENS: ReadonlySet<string> = new Set([
   "daemon-token-0123456789abcdef",
   "viewer-token-0123456789abcdef",
   "not-a-token-0123456789abcdef",
+  "relay-token-0123456789abcdef",
+  "real-relay-token-0123456789",
+  "local-token-0123456789abcdef",
 ]);
+const HEX = "0123456789abcdef";
+/** Hex characters in a row, ascending or descending, at least this many and half the token, make it too regular. */
+const MIN_HEX_RUN = 10;
 
 export interface TokenAdmissionOptions {
   /** Admits both roles. Defaults to `VIEWPORT_RELAY_TOKEN` when no option is given. */
@@ -58,16 +64,36 @@ export interface TokenAdmissionOptions {
 }
 
 /**
- * True for a token too regular to be random: fewer distinct characters than min(8, length / 4), or characters that
- * step by a constant (`abcd...`, `zyxw...`; `aaaa...` and `abab...` fall to the first rule). A random
- * token passes with overwhelming odds: a 16-character hex token has fewer than 4 distinct characters with
- * probability under 1e-9, and a 32-character one fewer than 8 with probability under 1e-9.
+ * True for a token too regular to be random: fewer distinct characters than min(8, length / 4), characters that
+ * step by a constant (`abcd...`, `zyxw...`; `aaaa...` and `abab...` fall to the first rule), or a run of consecutive
+ * hex digits (`0123456789abcdef`, `fedcba98...`, either case) of at least 10 characters that is half the token or
+ * more. A random token passes with overwhelming odds: a 16-character hex token has fewer than 4 distinct characters
+ * with probability under 1e-9, a 32-character one fewer than 8 with probability under 1e-9, and a 16-character one
+ * holds a 10-character hex run with probability under 1e-9.
  */
 export function lowEntropyToken(token: string): boolean {
   if (new Set(token).size < Math.min(8, Math.floor(token.length / 4))) return true;
+  if (longestHexRun(token) >= Math.max(MIN_HEX_RUN, Math.ceil(token.length / 2))) return true;
   const step = token.charCodeAt(1) - token.charCodeAt(0);
   for (let i = 2; i < token.length; i++) if (token.charCodeAt(i) - token.charCodeAt(i - 1) !== step) return false;
   return true;
+}
+
+/** The longest run of characters that step through `0123456789abcdef` by +1 or by -1 (case-insensitive). */
+function longestHexRun(token: string): number {
+  let longest = 1;
+  let run = 1;
+  let step = 0;
+  for (let i = 1; i < token.length; i++) {
+    const a = HEX.indexOf(token[i - 1]!.toLowerCase());
+    const b = HEX.indexOf(token[i]!.toLowerCase());
+    const d = a >= 0 && b >= 0 ? b - a : 0;
+    if ((d === 1 || d === -1) && (run === 1 || d === step)) run++;
+    else run = d === 1 || d === -1 ? 2 : 1;
+    step = d;
+    longest = Math.max(longest, run);
+  }
+  return longest;
 }
 
 /**

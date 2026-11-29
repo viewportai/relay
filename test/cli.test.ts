@@ -30,7 +30,7 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
       VIEWPORT_RELAY_PUBLIC_URL: "wss://relay.example",
       VIEWPORT_RELAY_ADMIN_TOKEN: "admin-token-0123456789",
       VIEWPORT_RELAY_TRUSTED_PROXIES: "10.0.0.0/8, 10.1.1.1",
-      VIEWPORT_RELAY_DAEMON_TOKENS: "daemon-a-0123456789ab,daemon-b-0123456789ab",
+      VIEWPORT_RELAY_DAEMON_TOKENS: "daemon-a-7f3k9q2m1x8z,daemon-b-4h6w0p5c2v9n",
       VIEWPORT_RELAY_MAX_MESSAGE_BYTES: "2048",
     });
     expect(config).toMatchObject({
@@ -171,7 +171,7 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
     );
   });
 
-  // The examples once hardcoded these; they pass every other check, so they are refused by name.
+  // The relay's examples and the daemon repo's docs once hardcoded these, so they are refused by name.
   test("tokens the examples once published are refused everywhere a token is checked", () => {
     const published = [
       "example-token-0123456789abcdef",
@@ -179,6 +179,9 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
       "daemon-token-0123456789abcdef",
       "viewer-token-0123456789abcdef",
       "not-a-token-0123456789abcdef",
+      "relay-token-0123456789abcdef",
+      "real-relay-token-0123456789",
+      "local-token-0123456789abcdef",
     ];
     for (const t of published) {
       expect(() => checkToken(t, "token")).toThrow(/published in the relay's examples/);
@@ -186,7 +189,8 @@ describe("viewport-relay CLI (DESIGN 3)", () => {
       expect(() => parseCli([], { VIEWPORT_RELAY_VIEWER_TOKENS: t })).toThrow(/published/);
     }
     expect(() => createRelay({ admission: openAdmission(), adminToken: published[1] })).toThrow(/published/);
-    expect(() => checkToken("example-token-0123456789abcdeF", "token")).not.toThrow();
+    // Matching is by exact name; a near copy falls to the entropy check instead (its hex run is half the token).
+    expect(() => checkToken("example-token-0123456789abcdeF", "token")).toThrow(/too regular/);
   });
 
   test("jsonLogger writes one JSON line per event and drops debug", () => {

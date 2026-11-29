@@ -82,7 +82,10 @@ Nothing here is published yet.
 - `--open` with a non-loopback public URL (`--public-url` or `VIEWPORT_RELAY_PUBLIC_URL`) is refused at startup,
   and `createRelay()` refuses `openAdmission()` with a non-loopback `publicUrl`.
 - The examples generate their tokens per run (`crypto.randomBytes`), and `checkToken` (so the CLI,
-  `tokenAdmission()` and `adminToken`) refuses the literal tokens they used to hardcode.
+  `tokenAdmission()` and `adminToken`) refuses the literal tokens they used to hardcode, and those the daemon repo's
+  docs and examples published (`relay-token-...`, `real-relay-token-...`, `local-token-...`). It also refuses a
+  token that is half or more a run of 10 or more consecutive hex digits (`0123456789abcdef`, either direction or
+  case), which the constant-step rule missed at the jump from `9` to `a`.
 
 ### Changed
 

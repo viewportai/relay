@@ -198,6 +198,24 @@ describe("tokenAdmission and openAdmission", () => {
     expect(() => tokenAdmission({ viewers: ["qqqqqqqqqqqqqqqqqqqq"] })).toThrow(/^viewer token: .*too regular/);
   });
 
+  test("a run of consecutive hex digits half the token or longer is refused; a shorter run beside random text passes", () => {
+    for (const bad of [
+      "0123456789abcdef",
+      "fedcba9876543210",
+      "0123456789ABCDEF",
+      "token-0123456789abcdef",
+      "x7-3456789abcdef",
+      "relay-tok3n-0123456789abcdef",
+    ]) {
+      expect(lowEntropyToken(bad), bad).toBe(true);
+      expect(() => tokenAdmission({ token: bad }), bad).toThrow(/too regular/);
+    }
+    // A 10-character run in a 31-character token, and runs broken by a non-hex character or a change of direction.
+    for (const ok of ["t0ken-for-both-roles-0123456789", "01234-56789abcd-k3q9xz", "0123454321fedcbA9x"]) {
+      expect(lowEntropyToken(ok), ok).toBe(false);
+    }
+  });
+
   test("reads VIEWPORT_RELAY_TOKEN by default and refuses to run without a token", async () => {
     const saved = process.env.VIEWPORT_RELAY_TOKEN;
     try {
