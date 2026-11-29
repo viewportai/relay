@@ -162,9 +162,17 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
   a channel or pair with a daemon.
 - **Denial-of-service bounds (defaults, all overridable).** "Per IP" below means an IPv4 address or an IPv6 /64.
   - Before the upgrade, on the server `listen` creates: a socket gets 10 s to send its headers (and to finish a TLS
-    handshake), and at most 16 per IP and 512 in all may wait to become a session; past either, new sockets are
-    destroyed at once. A trusted proxy counts only toward the 512.
-  - Upgrades: 120 per minute per IP, refused with 4008, and plain HTTP 429 past twice that.
+    handshake) and 20 s for its whole request (Node checks those two once a second). There is no keep-alive: every
+    HTTP response closes its socket. A socket that has not become a session is closed 20 s after it connected
+    (`headersTimeoutMs` + `registerTimeoutMs`), whatever it is doing. At most 16 per IP and 512 in all may wait to
+    become a session; a new socket past either cap evicts the oldest waiting socket of that IP (or of the whole
+    server), so a client that sends its upgrade at once still gets in. A trusted proxy counts only toward the 512.
+  - Upgrades: every upgrade with a well-formed token (or none) reaches admission unless sessions and upgrades in
+    flight already fill the 2,000 total cap, so a correct token is always checked; `tokenAdmission()` costs one
+    SHA-256 and a constant-time compare per configured token. Refusals before or by admission (bad or missing token, wrong role, admission error, total
+    cap): 120 per one-minute window per IP, then 4008 instead of the refusal's own code, and plain HTTP 429 past
+    twice that. Admitted upgrades: 120 per one-minute window per IP and token, counted whether or not a later step
+    (backoff, a cap, the hub id) refuses them, then 4008 and 429 the same way.
   - Sessions: 2,000 in total, 50 per IP and 64 viewers per hub, refused with 4008. Behind a trusted proxy these
     count the client's forwarded address.
   - Messages: 65,600 bytes. Viewer socket buffers: 4 MiB each (`maxBufferedBytes`), past which the viewer is closed
@@ -179,8 +187,9 @@ silently become one shared limit for everyone. The relay logs `proxy_headers_unt
     through a 64 KiB write window with at most 1 MiB unread (each window acked by a ping the daemon answers), so it
     shows on TCP and TLS alike, whatever the kernel buffers.
   - A viewer cut for not reading backs off per (IP, hub), first cut forgiven, then 2 s doubling to 5 minutes.
-- **Known limits.** The per-IP caps do not bound a holder of an IPv6 /48 or a distributed flood, token holders can
-  deny service, `--open` must never sit behind a proxy, and a plain `ws://` public URL sends tokens in cleartext.
+- **Known limits.** The per-IP caps do not bound a holder of an IPv6 /48 or a distributed flood, a process on the
+  daemon's own host shares its IP and can slow (not stop) its reconnects, token holders can deny service, `--open`
+  must never sit behind a proxy, and a plain `ws://` public URL sends tokens in cleartext.
   The full list is in [SECURITY.md](SECURITY.md#known-limits); operational limits (in-memory state, the vendored
   contract, the unverified container) are in [CHANGELOG.md](CHANGELOG.md#known-limits).
 

@@ -21,9 +21,10 @@ Nothing here is published yet.
   requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, or a non-loopback `Origin`; or any custom `Admission` function. Tokens via `Authorization: Bearer` or the browser
   subprotocol form `viewport.relay.v1, auth.<token>`.
 - Limits (wire 6.3 defaults, all overridable): message size, per-socket buffer, connections in total, per IP and
-  per hub, upgrades per minute per IP (plain HTTP 429 past twice the limit), counted apart for upgrades that pass
-  admission, tokenless upgrades refused and upgrades with a token refused, so a tokenless flood cannot lock token
-  holders on the same IP out. Per-IP limits and backoff count an
+  per hub, and an upgrade rate in two budgets: refusals per IP, and upgrades that pass admission per IP and token
+  (counted even when a later step refuses them), each answered 4008 and then plain HTTP 429 past twice the limit.
+  A correct token always reaches admission, so no flood of wrong or missing tokens locks a token holder out.
+  Per-IP limits and backoff count an
   IPv6 client by its /64. A relay-wide buffer budget (`maxRelayBufferedBytes`, 256 MiB) closes the largest holders
   (4013) and refuses upgrades (4008) while over it. Proxy headers from a peer that is not a trusted proxy log one warning per process.
 - Backpressure on the shared daemon socket: per-viewer accounting that cuts the viewer over its fair share (4013),
@@ -33,11 +34,13 @@ Nothing here is published yet.
   (IP, hub) for cut viewers with the first cut forgiven.
 - HTTP: `/health`, `/metrics` in Prometheus text format behind an admin token, 426 on the WebSocket paths, 404
   elsewhere. `handleUpgrade` and `handleRequest` mount the relay on your own server.
-- Sockets before the upgrade (requests still arriving, TLS handshakes, upgrades in admission) are capped on the
-  server `listen()` creates: 16 per IP and 512 in all (`maxPendingSocketsPerIp`, `maxPendingSockets`), with headers
-  and the TLS handshake due within `headersTimeoutMs` (10 s) and `server.maxConnections` set.
+- Sockets before a session (requests still arriving, TLS handshakes, upgrades in admission) are bounded on the
+  server `listen()` creates: 16 per IP and 512 in all (`maxPendingSocketsPerIp`, `maxPendingSockets`), a newcomer
+  past either evicting the oldest, with headers and the TLS handshake due within `headersTimeoutMs` (10 s), a hard
+  lifetime of `headersTimeoutMs + registerTimeoutMs`, `Connection: close` on every HTTP response, and
+  `server.maxConnections` set.
 - A startup warning (`cleartext_public_url`) when the public URL is plain `ws://` off loopback.
-- Log lines a peer can trigger at will (`socket_refused`, `admission_error`, `admission_timeout`,
+- Log lines a peer can trigger at will (`socket_evicted`, `admission_error`, `admission_timeout`,
   `register_failed`, `daemon_refused_no_origin`, `upgrade_failed`, `request_failed`, `server_error`) are limited to
   one per IP key (or one in all) per minute, carrying a `suppressed` count; metrics still count every event.
 - `viewport-relay` CLI: flags with `VIEWPORT_RELAY_*` environment twins, direct TLS, trusted proxies, limit

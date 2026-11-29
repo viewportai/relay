@@ -118,10 +118,11 @@ src/relay.ts         createRelay: hub registry, connection multiplexing, backpre
 src/register.ts      challenge, X25519 proof check (node:crypto)
 src/admission.ts     tokenAdmission (constant-time compare over SHA-256 digests), openAdmission
 src/http.ts          /health, /metrics (admin token), 404
-src/upgrade.ts       upgrade pipeline: rate limit, caps, path, auth, admit
-src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter per IP,
+src/upgrade.ts       upgrade pipeline: path, auth, admission, refusal and admitted budgets, backoff, caps
+src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter,
                      OffenderTable: backoff per (IP, hub) for cut viewers
-src/sockets.ts       SocketGuard: sockets before upgrade, capped per IP key and in total on `listen`'s server
+src/sockets.ts       SocketGuard: sockets before a session on `listen`'s server: oldest evicted past the per-IP
+                     and total caps, hard lifetime
 src/security.ts      client IP behind trusted proxies (X-Forwarded-For read from the right), per-IP limit key
                      (IPv6 by /64), constant-time compare
 src/frames.ts        daemon socket binary framing
@@ -143,26 +144,42 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
 
 ## 6. Decisions
 
-- One process, in-memory state. Restart drops connections; daemons and viewers reconnect with backoff.
+- One process, in-memory state. Restart drops connections; daemons and viewers reconnect with backoff. No limit
+  depends on remembering a client from before a restart.
+- **Pre-admission model.** (a) A correct token always reaches admission, and checking it is cheap
+  (`tokenAdmission()`: one SHA-256 and a constant-time compare per configured token); the only exception is a
+  relay whose sessions and upgrades in flight already fill `maxConnections`. (b) Only refusals are rate-limited
+  before a session, in one bucket per IP key: spending it changes a refusal's answer to 4008 and then HTTP 429,
+  never whether a token is checked. (c) Every upgrade that passes admission spends a budget per (IP key, token),
+  whether a later step (backoff, a cap, the hub id) refuses it or not. (d) A socket that has not become a session
+  is destroyed `headersTimeoutMs + registerTimeoutMs` after it connected, and HTTP responses close their socket.
+  (e) A full per-IP pending cap evicts that IP's oldest pending socket, and a full total cap the oldest anywhere,
+  so a newcomer that sends its upgrade at once always gets its chance.
 - Strict readings of the contract (none change it):
   - `public_url` must be a bare ws(s) origin: no path, query, fragment, credentials or trailing dot. Refused at startup.
   - Refusals happen after the WebSocket upgrade so browsers see the close code: 4001, 4003, 4004, 4008 (with its
     status frame first). Unknown paths are HTTP 404; an upgrade flood past twice the per-minute limit gets plain HTTP 429.
   - Connection caps (total, per IP, per hub) refuse with `relay.rate_limited` / 4008, `retry_after_ms: 5000`.
-    Upgrades still waiting on admission count toward the total cap. Admission has `registerTimeoutMs` (10 s) to
-    answer; past it the socket is closed with 1011 and the signal admission got is aborted.
-  - Sockets that have not reached a session (a request still arriving, a TLS handshake, an upgrade in admission)
-    are capped on the server `listen` creates: 16 per IP key and 512 in all (`maxPendingSocketsPerIp`,
-    `maxPendingSockets`), destroyed at once past either; trusted proxies count only toward the total. Headers (and
-    a TLS handshake) must arrive within `headersTimeoutMs` (10 s), a request within twice that, and the server holds
-    at most `maxConnections + maxPendingSockets` sockets. Session caps never see these sockets, so an embedder
-    calling `handleUpgrade` on its own server must apply equivalent limits itself.
-  - The upgrade rate (`upgradesPerMinutePerIp`, 120) is three budgets per IP key: upgrades that pass admission,
-    upgrades with no token that are refused (before or by admission), and upgrades with a token that are refused.
-    A tokenless flood never spends a token holder's budget, and a guessing run with wrong tokens is held to the
-    limit; past it only tokens already admitted from that IP still reach admission. Each refuses with 4008 and
-    `retry_after_ms`, then plain HTTP 429 past twice the limit.
-  - Log lines a peer can trigger at will (refused sockets, failed admissions, failed registrations) are limited to
+    Upgrades still waiting on admission count toward the total cap, checked once before admission (at the cap
+    nobody can be accepted, and on an embedder's server this bounds admissions in flight) and again after it.
+    Admission has `registerTimeoutMs` (10 s) to answer; past it the socket is closed with 1011 and the signal
+    admission got is aborted.
+  - Sockets that have not reached a session (a request still arriving, a TLS handshake, an upgrade in admission, a
+    refused socket reading its close frame) are capped on the server `listen` creates: 16 per IP key and 512 in all
+    (`maxPendingSocketsPerIp`, `maxPendingSockets`). A new socket past either cap evicts the oldest pending socket
+    of its IP key (or, for the total, of the server); trusted proxies count only toward the total. Headers (and a
+    TLS handshake) must arrive within `headersTimeoutMs` (10 s), a request within twice that (Node checks both once
+    a second), every HTTP response carries `Connection: close`, and a socket still pending
+    `headersTimeoutMs + registerTimeoutMs` (20 s) after it connected is destroyed. The server holds at most
+    `maxConnections + maxPendingSockets` sockets. Session caps never see these sockets, so an embedder calling
+    `handleUpgrade` on its own server must apply equivalent limits itself.
+  - The upgrade rate (`upgradesPerMinutePerIp`, 120, fixed one-minute windows) is two budgets. Refusals before or by
+    admission (bad auth, unknown or wrong-role token, admission error or timeout, the total cap before admission)
+    count per IP key; past the limit they are answered 4008 with `retry_after_ms` instead of their own code, and
+    plain HTTP 429 past twice it. Upgrades that pass admission count per (IP key, token digest), refused later or
+    not, with the same 4008 and 429. Neither budget stops a correct token from being checked, so a wrong-token or
+    tokenless flood from a shared IP, or a relay restart that forgot every client, never locks a token holder out.
+  - Log lines a peer can trigger at will (evicted sockets, failed admissions, failed registrations) are limited to
     one per IP key, or one in all for global events, per minute, with a `suppressed` count; metrics count every one.
   - Per-IP limits (connections, upgrade rate, backoff) key an IPv4 client by its address and an IPv6 client by its
     /64, since one holder usually gets a whole /64. `ip_hash` is keyed the same way.
@@ -172,7 +189,10 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     once per process when `X-Forwarded-For`, `Forwarded` or `X-Real-IP` arrives from an unlisted peer.
   - Auth: a non-bearer `Authorization`, two `auth.` entries, `auth.` without `viewport.relay.v1`, or header and
     protocol tokens that disagree are 4001. Tokens are tchar and at least 16 characters.
-  - One register attempt per challenge, 10 s to answer; anything else before registration is 4010.
+  - One register attempt per challenge, 10 s to answer. Only a register that cannot prove its key (a bad proof,
+    or a non-canonical daemon key) is 4010, which a daemon treats as fatal. No answer in time is 1011, a register
+    that does not parse or lacks its fields is 1002, and a binary frame before registration is 1003: a daemon
+    retries those.
   - A daemon `close` reaches the viewer as 4100 with the daemon's reason (clipped to 123 bytes), whatever code the
     daemon put in the frame. A viewer text frame is closed with 1003. A throwing admission, or a daemon arriving
     while the relay has no known origin, is closed with 1011.

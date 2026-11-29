@@ -39,20 +39,35 @@ way to read or alter a channel.
 - **IPv6 /48 bypass of per-IP caps.** Per-IP limits (sessions, sockets before upgrade, upgrade rate, backoff) key an
   IPv6 client by its /64. One holder of a /48 has 65,536 /64 keys, so those caps do not bound it; the global caps
   and the relay-wide buffer budget do.
+- **Processes on the daemon's host share its IP.** Anything running next to the daemon (its sandboxed agents
+  included) connects from the same address, on loopback or on the host's public IP, and can churn connections to
+  the relay. It cannot lock the daemon out: a full per-IP pending cap evicts that IP's oldest waiting socket rather
+  than refusing the newcomer, and a correct token always reaches admission. But a process that reconnects as fast
+  as it can makes each attempt a race against its evictions, so it can slow the daemon's reconnects, and it can
+  spend that IP's refusal budget so that refusals are answered 4008 or 429 instead of 4001. Without a token it
+  cannot spend the daemon token's admitted budget, which is counted per IP and token.
 - **Shared IPs and source-rewriting forwarders.** Per-IP limits key on the address the relay sees. Clients behind
   one NAT, CGNAT or office egress share one key, and so does everyone behind a TCP forwarder that rewrites the
   source without `X-Forwarded-For`: Docker's userland proxy (`docker-proxy`), a Kubernetes Service without
-  `externalTrafficPolicy: Local`, an L4 load balancer without PROXY protocol. Upgrade rate budgets are split, so a
-  peer with no token cannot spend a token holder's budget, but the 16 sockets per IP allowed before upgrade
-  (`maxPendingSocketsPerIp`) are counted before any request arrives and cannot tell a token holder from a flood:
-  16 idle sockets from a shared key block every client on it until `headersTimeoutMs` (10 s) closes them. Behind
-  such a forwarder, either raise the cap (`--limit maxPendingSocketsPerIp=512`, or
+  `externalTrafficPolicy: Local`, an L4 load balancer without PROXY protocol. On a shared key, the 16 sockets allowed
+  before upgrade (`maxPendingSocketsPerIp`) are shared too: many honest clients connecting at once evict each
+  other's oldest waiting sockets, and a flood on that key makes everyone's connects a race, as above. Behind such a
+  forwarder, either raise the cap (`--limit maxPendingSocketsPerIp=512`, or
   `VIEWPORT_RELAY_MAX_PENDING_SOCKETS_PER_IP`) and rely on the global caps (`maxPendingSockets`, `maxConnections`),
   or use an HTTP proxy that sets `X-Forwarded-For` and list it with `--trusted-proxy`. PROXY protocol is not
   supported in v0.1.
-- **Distributed floods fill the global caps.** Per-IP caps do not stop many IPs from filling the 2,000 session cap
-  or the 512 sockets allowed before upgrade, after which honest daemons and viewers are refused until the flood
-  stops. Put a network-level rate limiter in front of a relay exposed to the internet.
+- **Wrong tokens are never locked out, only slowed.** Every upgrade with a well-formed token reaches admission, so a
+  guessing run is not stopped: past 120 refusals in a one-minute window from one IP its attempts are answered 4008,
+  and past 240 with a plain HTTP 429 that skips the WebSocket handshake, while a correct token from the same IP is
+  still checked and admitted. Each check costs `tokenAdmission()` one SHA-256 and a constant-time compare per
+  configured token, and on the server `listen()` creates, checks in flight from one IP are bounded by its 16
+  pending sockets. Tokens of at least 16
+  random characters (`openssl rand -hex 32` gives 64) make guessing hopeless at any rate. A custom `Admission` runs
+  for every such upgrade too: keep it as cheap, or cache its answers.
+- **Distributed floods fill the global caps.** Per-IP caps do not stop many IPs from filling the 2,000 session cap,
+  after which honest daemons and viewers are refused until the flood stops, or from churning the 512 sockets allowed
+  before upgrade, which evicts the oldest waiting socket on each new connection and turns every honest connect into
+  a race. Put a network-level rate limiter in front of a relay exposed to the internet.
 - **Viewers of an offline hub hold slots with no timeout.** A viewer waiting for its hub to come online holds one of
   the hub's `maxViewersPerHub` slots (and a session slot) until it leaves.
 - **Token holders can deny service.** A viewer token admits viewers for any hub id. A holder can fill a hub's viewer
@@ -71,7 +86,8 @@ way to read or alter a channel.
 - **Tokens on the command line are visible.** `--token`, `--daemon-token`, `--viewer-token` and `--admin-token` show
   up in `ps` for every user on the machine. Use their environment twins (`VIEWPORT_RELAY_TOKEN` and the rest).
 - **Embedders must cap sockets before the upgrade themselves.** The relay's limits on sockets that have not reached
-  a session (16 per IP, 512 in all, headers within 10 s) apply only to the server `listen()` creates. With
+  a session (16 per IP and 512 in all with the oldest evicted, headers within 10 s, closed 20 s after connecting)
+  apply only to the server `listen()` creates; `handleRequest` still answers with `Connection: close` on yours. With
   `handleUpgrade` on your own server, the relay sees a socket only once its upgrade request is complete: set the
   server's `headersTimeout`, `requestTimeout`, `maxConnections` and TLS `handshakeTimeout`, and count sockets per IP
   on its `connection` event, or a peer with no token can hold sockets until the process runs out of file handles.
