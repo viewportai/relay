@@ -527,9 +527,12 @@ is dead; the viewer starts a fresh handshake after the next `relay.hub_online`.
 - Defaults: 65,600 bytes per WebSocket message (one channel message: a tag plus one Noise message), 4 MiB buffered
   per connection (then close `relay.slow_consumer`), 64 viewers per hub, 2000 connections total, 50 per IP, 120
   upgrades per minute per IP, ping every 30 s.
-- A daemon socket carries every viewer of its hub, so the relay does not close it for one viewer's traffic: a
-  viewer whose message finds or leaves the daemon socket over its buffer budget is closed with `relay.slow_consumer`
-  instead. The daemon socket also has a hard cap that counts every buffered byte, cut viewers' included: past twice
+- A daemon socket carries every viewer of its hub, so the relay does not close it for one viewer's traffic. It
+  counts each viewer's bytes still waiting in that socket's buffer. When the buffer is over its budget, the viewer
+  with the most waiting bytes is closed with `relay.slow_consumer`, but only if that is more than its fair share:
+  the budget divided by the hub's viewers, and never less than two maximum-size messages. A viewer at or under its
+  fair share is never closed for this. Bytes of viewers already gone (closed by the relay, by the daemon, or by
+  themselves) still drain but count against nobody. The daemon socket also has a hard cap that counts every buffered byte, cut viewers' included: past twice
   the budget the relay stops reading the hub's viewers and holds their messages, in order, until the socket drains
   below the budget. A daemon socket past four times the budget, or held back while draining less than 64 KiB in
   10 s, is closed with `relay.slow_consumer`: a daemon that stops reading loses its hub rather than grow the relay.
@@ -553,7 +556,10 @@ is dead; the viewer starts a fresh handshake after the next `relay.hub_online`.
 |---|---|
 | 1000 | Normal |
 | 1001 | Relay or daemon shutting down |
+| 1002 | Protocol error (a malformed WebSocket frame; sent to the daemon in a `close` frame for that viewer) |
+| 1003 | A viewer sent a text frame (viewers send only binary channel messages) |
 | 1009 | Message too large |
+| 1011 | Relay internal error: admission failed, or a daemon dialed before the relay knows its public origin |
 | 4001 | `relay.unauthorized` (bad or missing token) |
 | 4003 | `relay.forbidden` (token not valid for this role or hub) |
 | 4004 | `relay.hub_unknown` (viewer named a hub id that is not well formed) |
