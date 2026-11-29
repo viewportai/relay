@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "vitest";
 import { createRelay, openAdmission, type Relay } from "../src/index.js";
 import { type TestRelay, testRelay } from "../src/testing/index.js";
-import { ADMIN_TOKEN } from "./helpers.js";
+import { ADMIN_TOKEN, raw, until } from "./helpers.js";
 
 let r: TestRelay | undefined;
 afterEach(async () => {
@@ -58,6 +58,10 @@ describe("HTTP (wire 6.4)", () => {
 
   test("short admin tokens are refused; listen twice and after close are errors", async () => {
     expect(() => createRelay({ admission: openAdmission(), adminToken: "short" })).toThrow(/adminToken/);
+    // The same RFC 7230 rule as relay tokens: it travels in an Authorization header.
+    expect(() => createRelay({ admission: openAdmission(), adminToken: "admin token with spaces" })).toThrow(
+      /adminToken: tokens must be RFC 7230/,
+    );
     const relay: Relay = createRelay({ admission: openAdmission() });
     const { url, origin, port } = await relay.listen({ port: 0 });
     expect(url).toBe(`ws://127.0.0.1:${port}`);
@@ -78,6 +82,37 @@ describe("HTTP (wire 6.4)", () => {
     const second = createRelay({ admission: openAdmission() });
     await expect(second.listen({ port, host: "::1" })).rejects.toThrow(/EADDRINUSE/);
     await second.close();
+    await relay.close();
+  });
+
+  test("close() does not wait for a slow admission: pending upgrades are destroyed and admission is aborted", async () => {
+    let signal: AbortSignal | undefined;
+    const relay = createRelay({
+      admission: (request) => {
+        signal = request.signal;
+        return new Promise(() => {}); // never answers
+      },
+    });
+    const { url } = await relay.listen({ port: 0 });
+    const pending = raw(`${url}/v1/viewer?hub=vpd_aaaaaaaaaaaaaaaaaaaaaaaaaa`);
+    await until(() => signal !== undefined);
+    const started = Date.now();
+    await relay.close();
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(signal?.aborted).toBe(true);
+    await expect(pending.opened).rejects.toThrow();
+  });
+
+  test("a server error after listen is logged, not thrown", async () => {
+    const errors: unknown[] = [];
+    const relay = createRelay({
+      admission: openAdmission(),
+      logger: { debug() {}, info() {}, warn() {}, error: (message, fields) => errors.push({ message, fields }) },
+    });
+    await relay.listen({ port: 0 });
+    const server = (relay as unknown as { server: import("node:http").Server }).server;
+    server.emit("error", Object.assign(new Error("too many open files"), { code: "EMFILE" }));
+    expect(errors).toEqual([{ message: "server_error", fields: { code: "EMFILE", error: "too many open files" } }]);
     await relay.close();
   });
 });

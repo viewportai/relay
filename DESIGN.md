@@ -49,7 +49,7 @@ const { url } = await dev.listen({ port: 0 });
 | Concept | Meaning |
 |---|---|
 | Hub | One daemon's routing point. Hub id = `daemon_id`, proven by the daemon's key at registration (wire 6.1) |
-| Admission | Decides whether a socket may use the relay: `tokenAdmission()` default (reads `VIEWPORT_RELAY_TOKEN`), `openAdmission()` for loopback dev (it refuses any request carrying `X-Forwarded-For` or `Forwarded`, since behind a proxy every request looks like loopback), or any function |
+| Admission | Decides whether a socket may use the relay: `tokenAdmission()` default (reads `VIEWPORT_RELAY_TOKEN`), `openAdmission()` for loopback dev (it refuses requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, since behind a proxy every request looks like loopback, or a non-loopback `Origin`, so a web page cannot use it), or any function |
 | Connection | A viewer socket attached to a hub, multiplexed onto the daemon socket by a 4-byte `conn` id |
 | Limits | Message size, buffered bytes, connections per IP / hub / total, upgrade rate |
 
@@ -86,13 +86,15 @@ interface RelayLimits {
   upgradesPerMinutePerIp; pingIntervalMs; registerTimeoutMs: number;
 }
 type Admission = (req: { role: "daemon" | "viewer"; token: string | undefined; hub?: string; ip: string;
-  forwarded?: boolean }) =>                // forwarded: the upgrade carried X-Forwarded-For or Forwarded
+  forwarded?: boolean;                     // the upgrade carried X-Forwarded-For, Forwarded or X-Real-IP
+  origin?: string;                         // its Origin header, if any
+  signal?: AbortSignal }) =>               // aborted when the relay closes
   Promise<{ ok: true; principal?: string } | { ok: false; code: "relay.unauthorized" | "relay.forbidden" }>;
 ```
 
 ```ts
 tokenAdmission(options?: { token?: string; daemons?: string[]; viewers?: string[] }): Admission  // token: both roles
-openAdmission(): Admission                                                                      // loopback only, never proxied
+openAdmission(): Admission                                                       // loopback only, never proxied or cross-origin
 ```
 
 Also exported: `CLOSE` (close codes), `RelayError`, `DEFAULT_LIMITS`, `hubIdOf(daemonKey)`, `relayOrigin(publicUrl)`,
@@ -117,7 +119,8 @@ src/http.ts          /health, /metrics (admin token), 404
 src/upgrade.ts       upgrade pipeline: rate limit, caps, path, auth, admit
 src/limits.ts        RelayLimits defaults (wire 6.3), fixed window upgrade limiter per IP,
                      OffenderTable: backoff per (IP, hub) for cut viewers
-src/security.ts      client IP behind trusted proxies (X-Forwarded-For read from the right), constant-time compare
+src/security.ts      client IP behind trusted proxies (X-Forwarded-For read from the right), per-IP limit key
+                     (IPv6 by /64), constant-time compare
 src/frames.ts        daemon socket binary framing
 src/errors.ts        close codes, RelayError
 src/cli.ts, bin.ts   viewport-relay
@@ -143,17 +146,24 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - Refusals happen after the WebSocket upgrade so browsers see the close code: 4001, 4003, 4004, 4008 (with its
     status frame first). Unknown paths are HTTP 404; an upgrade flood past twice the per-minute limit gets plain HTTP 429.
   - Connection caps (total, per IP, per hub) refuse with `relay.rate_limited` / 4008, `retry_after_ms: 5000`.
+  - Per-IP limits (connections, upgrade rate, backoff) key an IPv4 client by its address and an IPv6 client by its
+    /64, since one holder usually gets a whole /64. `ip_hash` still uses the full address.
+  - The client IP is the socket peer unless that peer is listed in `trustedProxies`. Behind a proxy that is not
+    listed, every client has the proxy's address, so per-IP limits silently become global: one busy client can use
+    up the proxy's 50 connections or 120 upgrades a minute for everyone. The relay logs `proxy_headers_untrusted`
+    once per process when `X-Forwarded-For`, `Forwarded` or `X-Real-IP` arrives from an unlisted peer.
   - Auth: a non-bearer `Authorization`, two `auth.` entries, `auth.` without `viewport.relay.v1`, or header and
     protocol tokens that disagree are 4001. Tokens are tchar and at least 16 characters.
   - One register attempt per challenge, 10 s to answer; anything else before registration is 4010.
   - A daemon `close` reaches the viewer as 4100 with the daemon's reason (clipped to 123 bytes), whatever code the
-    daemon put in the frame. A viewer text frame is closed with 1003.
+    daemon put in the frame. A viewer text frame is closed with 1003. A throwing admission, or a daemon arriving
+    while the relay has no known origin, is closed with 1011.
   - `ip_hash` = HMAC-SHA256(per-process salt, hub || 0 || ip), hex: stable per hub, not linkable across hubs.
   - Buffer limit applies to each socket. A slow viewer socket is closed with 4013.
   - The daemon socket is shared by every viewer of its hub, so its buffer is accounted per viewer. Over budget, the
     viewer whose unflushed frames hold the largest share is cut with 4013, but only past its fair share (the budget
-    split across the hub's viewers, never under two maximum frames). Bytes of cut viewers are retired: they drain
-    but count against nobody.
+    split across the hub's viewers, never under two maximum frames). Bytes of viewers that left, were cut, or whose
+    channel the daemon closed are retired: they drain but count against nobody.
   - Hard cap on the daemon socket, retired bytes included: past twice the budget (or retired bytes alone over it)
     viewer traffic is held back and viewer sockets stop being read; under the budget, forwarding resumes. Past four
     times the budget (reachable only when one message exceeds twice the budget, since traffic is held back from

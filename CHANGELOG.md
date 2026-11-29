@@ -18,10 +18,11 @@ Nothing here is published yet.
   replaces the old socket (4009) and its viewers get new connections.
 - Admission: `tokenAdmission()` with one token for both roles or separate daemon and viewer lists, compared in
   constant time over SHA-256 digests; `openAdmission()` for loopback development, refused off loopback and for
-  proxied requests; or any custom `Admission` function. Tokens via `Authorization: Bearer` or the browser
+  requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, or a non-loopback `Origin`; or any custom `Admission` function. Tokens via `Authorization: Bearer` or the browser
   subprotocol form `viewport.relay.v1, auth.<token>`.
 - Limits (wire 6.3 defaults, all overridable): message size, per-socket buffer, connections in total, per IP and
-  per hub, upgrades per minute per IP (plain HTTP 429 past twice the limit).
+  per hub, upgrades per minute per IP (plain HTTP 429 past twice the limit). Per-IP limits and backoff count an
+  IPv6 client by its /64. Proxy headers from a peer that is not a trusted proxy log one warning per process.
 - Backpressure on the shared daemon socket: per-viewer accounting that cuts the viewer over its fair share (4013),
   bytes of cut viewers retired from the budget, a hard cap that holds viewer traffic past twice the budget and
   closes a daemon past four times or when it stops draining, drain progress measured through a 64 KiB write window

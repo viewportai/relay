@@ -114,8 +114,15 @@ describe("token auth forms (wire 6.1)", () => {
     const daemon = await r.daemon({ token: TOKEN });
     await connectViewer(r.url, daemon.hub);
     expect(seen).toEqual([
-      { role: "daemon", token: TOKEN, ip: "127.0.0.1", forwarded: false },
-      { role: "viewer", token: undefined, hub: daemon.hub, ip: "127.0.0.1", forwarded: false },
+      { role: "daemon", token: TOKEN, ip: "127.0.0.1", forwarded: false, signal: expect.any(AbortSignal) },
+      {
+        role: "viewer",
+        token: undefined,
+        hub: daemon.hub,
+        ip: "127.0.0.1",
+        forwarded: false,
+        signal: expect.any(AbortSignal),
+      },
     ]);
   });
 });
@@ -192,7 +199,7 @@ describe("tokenAdmission and openAdmission", () => {
     expect(() => createRelay({ admission: open, trustedProxies: ["10.0.0.1"] })).toThrow(/trustedProxies/);
   });
 
-  test("openAdmission refuses proxied requests: X-Forwarded-For or Forwarded", async () => {
+  test("openAdmission refuses proxied requests: X-Forwarded-For, Forwarded or X-Real-IP", async () => {
     const open = openAdmission();
     expect(await open({ role: "viewer", token: undefined, ip: "127.0.0.1", forwarded: true })).toEqual({
       ok: false,
@@ -200,13 +207,53 @@ describe("tokenAdmission and openAdmission", () => {
     });
     r = await testRelay();
     const hub = daemonKey().hub;
-    const proxies: Record<string, string>[] = [{ "x-forwarded-for": "203.0.113.9" }, { forwarded: "for=203.0.113.9" }];
+    const proxies: Record<string, string>[] = [
+      { "x-forwarded-for": "203.0.113.9" },
+      { forwarded: "for=203.0.113.9" },
+      { "x-real-ip": "203.0.113.9" },
+    ];
     for (const headers of proxies) {
       const proxied = raw(`${r.url}/v1/viewer?hub=${hub}`, { headers });
       expect((await proxied.closed).code).toBe(CLOSE.forbidden);
     }
     const direct = await r.viewer(hub);
     expect(direct).toBeDefined();
+  });
+
+  test("openAdmission refuses a non-loopback Origin, so a web page cannot use it; loopback origins pass", async () => {
+    const open = openAdmission();
+    const ask = (origin: string) => open({ role: "viewer", token: undefined, ip: "127.0.0.1", origin });
+    for (const origin of ["https://evil.example", "http://127.0.0.1.evil.example", "null", "garbage"]) {
+      expect(await ask(origin)).toEqual({ ok: false, code: "relay.forbidden" });
+    }
+    for (const origin of ["http://localhost:3000", "http://127.0.0.1:5173", "http://[::1]:8080"]) {
+      expect(await ask(origin)).toEqual({ ok: true, principal: "open" });
+    }
+    r = await testRelay();
+    const hub = daemonKey().hub;
+    for (const origin of ["https://evil.example", "null"]) {
+      const page = raw(`${r.url}/v1/viewer?hub=${hub}`, { origin });
+      expect((await page.closed).code).toBe(CLOSE.forbidden);
+      const daemonFromPage = raw(`${r.url}/v1/daemon`, { origin });
+      expect((await daemonFromPage.closed).code).toBe(CLOSE.forbidden);
+    }
+    const local = raw(`${r.url}/v1/viewer?hub=${hub}`, { origin: "http://localhost:3000" });
+    expect(JSON.parse((await local.next()) as string)).toEqual({ type: "status", code: "relay.hub_offline" });
+    local.ws.close();
+  });
+
+  test("a custom admission sees the Origin header", async () => {
+    const origins: (string | undefined)[] = [];
+    r = await testRelay({
+      admission: async ({ origin }) => {
+        origins.push(origin);
+        return { ok: true };
+      },
+    });
+    const page = raw(`${r.url}/v1/viewer?hub=${daemonKey().hub}`, { origin: "https://app.example" });
+    await page.next();
+    page.ws.close();
+    expect(origins).toEqual(["https://app.example"]);
   });
 
   test("listening off loopback needs publicUrl", async () => {

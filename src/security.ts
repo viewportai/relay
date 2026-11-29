@@ -19,6 +19,42 @@ export function isLoopbackHost(host: string): boolean {
   return h === "localhost" || isLoopbackIp(h);
 }
 
+/** True for an `Origin` header naming a loopback host. `null`, anything unparsable or any other host is false. */
+export function isLoopbackOrigin(origin: string): boolean {
+  try {
+    return isLoopbackHost(new URL(origin).hostname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The key per-IP limits and backoff count under: the IPv4 address, or the /64 of an IPv6 address. One IPv6 holder
+ * usually gets a whole /64, so keying by the full address would let it pick a fresh bucket per connection.
+ */
+export function limitKey(ip: string): string {
+  const n = normalizeIp(ip).split("%")[0]!.toLowerCase();
+  if (!net.isIPv6(n)) return n;
+  const hextets = (part: string): string[] => {
+    if (part === "") return [];
+    const groups = part.split(":");
+    const last = groups.at(-1)!;
+    if (net.isIPv4(last)) {
+      const [a, b, c, d] = last.split(".").map(Number) as [number, number, number, number];
+      groups.splice(-1, 1, ((a << 8) | b).toString(16), ((c << 8) | d).toString(16));
+    }
+    return groups;
+  };
+  const [head = "", tail] = n.split("::");
+  const left = hextets(head);
+  const right = tail === undefined ? [] : hextets(tail);
+  const full = [...left, ...Array(8 - left.length - right.length).fill("0"), ...right];
+  return `${full
+    .slice(0, 4)
+    .map((g) => Number.parseInt(g, 16).toString(16))
+    .join(":")}::/64`;
+}
+
 /** A matcher for trusted proxy addresses and CIDRs. Invalid entries are a config error, never skipped. */
 export function trustedProxyMatcher(entries: readonly string[]): (ip: string) => boolean {
   const list = new net.BlockList();

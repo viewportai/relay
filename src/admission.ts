@@ -1,5 +1,5 @@
 import { RelayError } from "./errors.js";
-import { isLoopbackIp, isTokenChars, matchesDigest, sha256 } from "./security.js";
+import { isLoopbackIp, isLoopbackOrigin, isTokenChars, matchesDigest, sha256 } from "./security.js";
 
 export type Role = "daemon" | "viewer";
 
@@ -11,8 +11,15 @@ export interface AdmissionRequest {
   hub?: string;
   /** Client IP (trusted proxies applied). */
   ip: string;
-  /** The upgrade carried `X-Forwarded-For` or `Forwarded`: a proxy may sit in front, so `ip` can be the proxy's. */
+  /**
+   * The upgrade carried `X-Forwarded-For`, `Forwarded` or `X-Real-IP`: a proxy may sit in front, so `ip` can be the
+   * proxy's.
+   */
   forwarded?: boolean;
+  /** The upgrade's `Origin` header, when it carried one (browsers always send it). */
+  origin?: string;
+  /** Aborted when the relay closes: a slow admission can stop early. The relay refuses the socket either way. */
+  signal?: AbortSignal;
 }
 
 export type AdmissionResult =
@@ -72,12 +79,15 @@ export function tokenAdmission(options: TokenAdmissionOptions = {}): Admission {
 
 /**
  * Admits anyone from a loopback address. For tests and local development; the relay refuses it off loopback.
- * Behind a reverse proxy on the same host every request comes from loopback, so a request carrying
- * `X-Forwarded-For` or `Forwarded` is refused (`relay.forbidden`): put a proxied relay behind `tokenAdmission()`.
+ * Refused (`relay.forbidden`): requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP` (behind a reverse
+ * proxy on the same host every request comes from loopback; put a proxied relay behind `tokenAdmission()`), and
+ * requests carrying a non-loopback `Origin`, including `null` (a web page the user visits must not reach it).
  */
 export function openAdmission(): Admission {
-  const admission: Admission = async ({ ip, forwarded }) =>
-    isLoopbackIp(ip) && !forwarded ? { ok: true, principal: "open" } : { ok: false, code: "relay.forbidden" };
+  const admission: Admission = async ({ ip, forwarded, origin }) =>
+    isLoopbackIp(ip) && !forwarded && (origin === undefined || isLoopbackOrigin(origin))
+      ? { ok: true, principal: "open" }
+      : { ok: false, code: "relay.forbidden" };
   Object.defineProperty(admission, OPEN, { value: true });
   return admission;
 }

@@ -5,7 +5,7 @@ import type { Admission, AdmissionResult, Role } from "./admission.js";
 import { CLOSE, CLOSE_REASON } from "./errors.js";
 import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
 import { HUB_ID } from "./register.js";
-import { isTokenChars, resolveClientIp } from "./security.js";
+import { isTokenChars, limitKey, resolveClientIp } from "./security.js";
 
 export const SUBPROTOCOL = "viewport.relay.v1";
 /** `retry_after_ms` sent when a connection cap (not the upgrade rate) refuses a socket. */
@@ -62,8 +62,13 @@ interface UpgradeHost {
   /** Milliseconds a viewer from this IP must still wait to attach to this hub after cuts (slow consumer), or 0. */
   backoff(ip: string, hub: string): number;
   warn(message: string, fields: Record<string, unknown>): void;
+  /** Aborted when the relay closes; handed to admission. */
+  signal?: AbortSignal;
   accept(role: Role, ws: WebSocket, context: { ip: string; hub?: string; principal?: string }): void;
 }
+
+/** Proxy headers from a peer that is not a trusted proxy are warned about once per process. */
+let warnedUntrustedProxy = false;
 
 function rejectHttp(socket: Duplex, status: string, headers: string[] = []): void {
   if (socket.writable) socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${headers.join("")}\r\n`);
@@ -108,12 +113,24 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
   }
   const wss = host.wss[role];
   const ip = resolveClientIp(req.socket.remoteAddress, req.headers["x-forwarded-for"], host.isTrustedProxy);
+  const forwarded =
+    req.headers["x-forwarded-for"] !== undefined ||
+    req.headers.forwarded !== undefined ||
+    req.headers["x-real-ip"] !== undefined;
+  if (forwarded && !warnedUntrustedProxy && !host.isTrustedProxy(req.socket.remoteAddress ?? "")) {
+    // Behind a proxy that is not listed, every client shares the proxy's address: per-IP limits become global.
+    warnedUntrustedProxy = true;
+    host.warn("proxy_headers_untrusted", {
+      peer: req.socket.remoteAddress,
+      hint: "per-IP limits key on this peer address; list the proxy with --trusted-proxy (trustedProxies)",
+    });
+  }
   const reject = (result: string, code: number, retryAfterMs?: number) => {
     host.count("relay_upgrades_total", { role, result });
     rejectWithClose(wss, req, socket, head, code, retryAfterMs);
   };
 
-  const rate = host.limiter.hit(ip, host.now());
+  const rate = host.limiter.hit(limitKey(ip), host.now());
   if (!rate.allowed) {
     // Past twice the limit, stop paying for WebSocket handshakes: plain 429.
     if (rate.overBy > host.limits.upgradesPerMinutePerIp) {
@@ -142,8 +159,16 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
 
   let decision: AdmissionResult;
   try {
-    const forwarded = req.headers["x-forwarded-for"] !== undefined || req.headers.forwarded !== undefined;
-    decision = await host.admission({ role, token: auth.token, ip, forwarded, ...(hub ? { hub } : {}) });
+    const origin = req.headers.origin;
+    decision = await host.admission({
+      role,
+      token: auth.token,
+      ip,
+      forwarded,
+      ...(origin !== undefined ? { origin } : {}),
+      ...(host.signal ? { signal: host.signal } : {}),
+      ...(hub ? { hub } : {}),
+    });
   } catch (error) {
     host.warn("admission_error", { role, ip, error: error instanceof Error ? error.message : String(error) });
     return reject("admission_error", CLOSE.internalError);

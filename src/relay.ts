@@ -4,7 +4,7 @@ import { createServer as createHttpsServer } from "node:https";
 import type { AddressInfo } from "node:net";
 import type { Duplex } from "node:stream";
 import { type RawData, type WebSocket, WebSocketServer } from "ws";
-import { type Admission, isOpenAdmission, type Role, tokenAdmission } from "./admission.js";
+import { type Admission, checkToken, isOpenAdmission, type Role, tokenAdmission } from "./admission.js";
 import { CLOSE, CLOSE_REASON, RelayError } from "./errors.js";
 import {
   clipReason,
@@ -25,7 +25,7 @@ import {
   resolveLimits,
 } from "./limits.js";
 import { type Challenge, createChallenge, relayOrigin, verifyRegister } from "./register.js";
-import { isLoopbackHost, sha256, trustedProxyMatcher } from "./security.js";
+import { isLoopbackHost, limitKey, sha256, trustedProxyMatcher } from "./security.js";
 import { handleUpgrade, SUBPROTOCOL } from "./upgrade.js";
 import { RELAY_VERSION } from "./version.js";
 
@@ -217,6 +217,10 @@ class RelayServer implements Relay {
   private server: Server | undefined;
   private pingTimer: NodeJS.Timeout | undefined;
   private closed = false;
+  /** Upgrade sockets not yet handed to a session (admission may still be running): destroyed on close. */
+  private readonly upgrading = new Set<Duplex>();
+  /** Aborted on close; passed to admission so a slow lookup can stop early. */
+  private readonly closing = new AbortController();
 
   constructor(options: RelayOptions) {
     this.limits = resolveLimits(options.limits);
@@ -250,9 +254,7 @@ class RelayServer implements Relay {
       }),
       viewer: new WebSocketServer({ ...common, handleProtocols, maxPayload: this.limits.maxMessageBytes }),
     };
-    if (options.adminToken !== undefined && options.adminToken.length < 16) {
-      throw new RelayError("relay.invalid_config", "adminToken must be at least 16 characters.");
-    }
+    if (options.adminToken !== undefined) checkToken(options.adminToken, "adminToken");
     this.requestHandler = createHttpHandler({
       adminDigest: options.adminToken === undefined ? undefined : sha256(options.adminToken),
       renderMetrics: () => this.renderMetrics(),
@@ -288,6 +290,10 @@ class RelayServer implements Relay {
         resolve();
       });
     });
+    // After listen, a server error (EMFILE on accept, for one) is logged, never an uncaught exception.
+    server.on("error", (error: Error & { code?: string }) => {
+      this.logger.error("server_error", { code: error.code, error: error.message });
+    });
     this.server = server;
     const port = (server.address() as AddressInfo).port;
     const hostPart = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
@@ -306,6 +312,8 @@ class RelayServer implements Relay {
       socket.destroy();
       return;
     }
+    this.upgrading.add(socket);
+    socket.once("close", () => this.upgrading.delete(socket));
     void handleUpgrade(
       {
         limits: this.limits,
@@ -316,7 +324,7 @@ class RelayServer implements Relay {
         wss: this.wss,
         originKnown: () => this.publicOrigin !== undefined,
         connectionCount: () => this.sessions.size,
-        ipCount: (ip) => this.perIp.get(ip) ?? 0,
+        ipCount: (ip) => this.perIp.get(limitKey(ip)) ?? 0,
         hubViewerCount: (hub) => this.hubs.get(hub)?.viewers.size ?? 0,
         count: (metric, labels) => this.count(metric, labels),
         backoff: (ip, hub) => {
@@ -325,8 +333,12 @@ class RelayServer implements Relay {
           return wait;
         },
         warn: (message, fields) => this.logger.warn(message, fields),
-        accept: (role, ws, context) =>
-          role === "daemon" ? this.acceptDaemon(ws, context.ip) : this.acceptViewer(ws, context.ip, context.hub!),
+        signal: this.closing.signal,
+        accept: (role, ws, context) => {
+          this.upgrading.delete(socket);
+          if (role === "daemon") this.acceptDaemon(ws, context.ip);
+          else this.acceptViewer(ws, context.ip, context.hub!);
+        },
       },
       req,
       socket,
@@ -355,6 +367,10 @@ class RelayServer implements Relay {
     if (this.closed) return;
     this.closed = true;
     clearInterval(this.pingTimer);
+    this.closing.abort();
+    // An upgrade still in admission (or refused and waiting out its close grace) would hold server.close open.
+    for (const socket of this.upgrading) socket.destroy();
+    this.upgrading.clear();
     for (const s of [...this.sessions]) {
       this.release(s);
       s.ws.close(CLOSE.goingAway, "relay shutting down");
@@ -375,7 +391,8 @@ class RelayServer implements Relay {
 
   private track(session: DaemonSession | ViewerSession): void {
     this.sessions.add(session);
-    this.perIp.set(session.ip, (this.perIp.get(session.ip) ?? 0) + 1);
+    const key = limitKey(session.ip);
+    this.perIp.set(key, (this.perIp.get(key) ?? 0) + 1);
     session.ws.on("pong", () => {
       session.alive = true;
     });
@@ -391,9 +408,10 @@ class RelayServer implements Relay {
   /** Remove from the counts exactly once. */
   private release(session: DaemonSession | ViewerSession): void {
     if (!this.sessions.delete(session)) return;
-    const n = (this.perIp.get(session.ip) ?? 1) - 1;
-    if (n <= 0) this.perIp.delete(session.ip);
-    else this.perIp.set(session.ip, n);
+    const key = limitKey(session.ip);
+    const n = (this.perIp.get(key) ?? 1) - 1;
+    if (n <= 0) this.perIp.delete(key);
+    else this.perIp.set(key, n);
   }
 
   private closeSocket(session: Session, code: number, reason?: string): void {
@@ -955,7 +973,8 @@ class RelayServer implements Relay {
   }
 }
 
-const offenderKey = (ip: string, hub: string): string => `${ip} ${hub}`;
+/** Per (IP, hub), the IP as `limitKey` counts it (an IPv6 /64). */
+const offenderKey = (ip: string, hub: string): string => `${limitKey(ip)} ${hub}`;
 
 /** Bytes waiting for a daemon socket: the relay's own queue plus what the socket holds. */
 const pending = (daemon: DaemonSession): number => daemon.outboxBytes + daemon.ws.bufferedAmount;

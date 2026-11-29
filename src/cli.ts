@@ -14,7 +14,7 @@ Usage: viewport-relay [options]
   --token <t>            admits daemons and viewers           VIEWPORT_RELAY_TOKEN
   --daemon-token <t>     admits daemons (repeatable)          VIEWPORT_RELAY_DAEMON_TOKENS (comma separated)
   --viewer-token <t>     admits viewers (repeatable)          VIEWPORT_RELAY_VIEWER_TOKENS (comma separated)
-  --open                 no tokens; loopback only
+  --open                 no tokens; loopback only, never proxied or cross-origin
   --host <h>             default 127.0.0.1                    VIEWPORT_RELAY_HOST
   --port <n>             default 7072                         VIEWPORT_RELAY_PORT
   --public-url <url>     the URL daemons dial (wss://...)     VIEWPORT_RELAY_PUBLIC_URL

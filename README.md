@@ -70,10 +70,11 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    viewport-relay 0.1.0 listening on ws://127.0.0.1:7072 (origin ws://127.0.0.1:7072)
    ```
 
-2. Check it from another terminal:
+2. Open a second terminal in this repo for the rest. `$TOKEN` is set only in the first, so export the same value here:
 
    ```bash
-   curl -s localhost:7072/health     # {"ok":true}
+   export TOKEN='paste the token from step 1'   # in step 1's terminal: echo "$TOKEN"
+   curl -s localhost:7072/health                 # {"ok":true}
    ```
 
 3. Run the examples. Each starts its own relay in process, so none needs the one above or any key:
@@ -88,10 +89,15 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
 4. Optional, needs the daemon repo: connect a real daemon. In [Viewport Daemon](https://github.com/viewportai/daemon),
    `connectRelay` registers a daemon's hub on a relay. Its `pair-relay` example pairs a viewer and streams a
    session through a relay; by default it uses an in-process stand-in, and with these two variables set it uses the
-   relay from step 1 instead (one token for both roles, so it may go in pair links):
+   relay from step 1 instead (one token for both roles, so it may go in pair links).
+
+   This needs the daemon's 0.32 rebuild, which is its default branch from that release onward. Older checkouts
+   have no `examples/ts/pair-relay`; check with `ls examples/ts/pair-relay` after cloning. Clone it next to this
+   repo as `daemon` (where `make contract` looks for it), from the second terminal of step 2:
 
    ```bash
-   git clone https://github.com/viewportai/daemon.git && cd daemon
+   cd .. && git clone https://github.com/viewportai/daemon.git daemon && cd daemon
+   ls examples/ts/pair-relay          # missing: this checkout predates the 0.32 rebuild
    corepack pnpm install && corepack pnpm exec tsup
    VIEWPORT_RELAY_URL=ws://127.0.0.1:7072 VIEWPORT_RELAY_TOKEN="$TOKEN" \
      corepack pnpm exec tsx examples/ts/pair-relay/main.ts
@@ -104,6 +110,11 @@ To run off loopback, set `--public-url` to the exact URL daemons dial (`wss://re
 binds every registration proof ([`listen-modes`](examples/ts/listen-modes/main.ts) shows the same from the
 API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see `node dist/bin.js --help`.
 
+Behind a reverse proxy or load balancer, pass its address to `--trusted-proxy` (IPs or CIDRs). Without it the relay
+sees every client as the proxy's address, so the per-IP limits (50 connections, 120 upgrades a minute, backoff)
+silently become one shared limit for everyone. The relay logs `proxy_headers_untrusted` once when `X-Forwarded-For`
+or `X-Real-IP` arrives from a peer that is not a trusted proxy.
+
 ## Use cases
 
 - **Reach daemons behind NAT.** Daemons only dial out, so a machine with no open port is reachable through one
@@ -112,8 +123,9 @@ API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see 
   register a hub, and browsers pass the token as a WebSocket subprotocol.
   [`separate-tokens`](examples/ts/separate-tokens/main.ts)
 - **Mount it on a server you already run.** `handleUpgrade` and `handleRequest` attach to any Node HTTP server
-  behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token.
-  [`embed-server`](examples/ts/embed-server/main.ts)
+  behind your own TLS terminator, with `/health` and Prometheus-style `/metrics` behind an admin token. If that
+  server sits behind a proxy, list it in `trustedProxies`, or per-IP limits apply to the proxy's address and so to
+  everyone at once. [`embed-server`](examples/ts/embed-server/main.ts)
 - **Test your own daemon or viewer client.** `testRelay()` runs a real relay on loopback with fake daemons and
   viewers that speak the wire contract, including hub replacement on reconnect.
   [`test-helpers`](examples/ts/test-helpers/main.ts)
@@ -143,8 +155,9 @@ API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see 
 - **Known limits.** State is in memory in one process: a restart drops every connection and clients reconnect.
   The offender table is bounded at 10,000 (IP, hub) keys, so an attacker cut from more keys than that, for example
   across many IPs, can evict an older offender early; the daemon socket's hard cap, not the table, bounds memory.
-  Per-IP limits do not stop a distributed flood from filling the global connection cap. `--open` admits anyone on
-  loopback and refuses proxied requests; never put it behind a reverse proxy.
+  Per-IP limits do not stop a distributed flood from filling the global connection cap; they count an IPv6 client
+  by its /64. `--open` admits anyone on loopback and refuses requests carrying X-Forwarded-For, Forwarded or
+  X-Real-IP, or a non-loopback Origin; never put it behind a reverse proxy.
 
 Report vulnerabilities privately: see [SECURITY.md](SECURITY.md).
 
