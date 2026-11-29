@@ -441,7 +441,10 @@ describe("limits (wire 6.3)", () => {
   // A ping queues behind the viewer's backlog, so a viewer reading steadily on a slow link pongs late. Drain progress
   // counts as alive: it is cut only past its buffer budget (wire 6.3), never by the heartbeat while it reads.
   test("heartbeat: a viewer draining slowly through a backlog stays; one that reads nothing and never pongs goes", async () => {
-    r = await testRelay({ limits: { pingIntervalMs: 30_000 } }); // heartbeats below are called by hand
+    // Heartbeats below are called by hand. The slow viewer's backlog must outlast the window even when the kernel
+    // takes several MiB of it (Linux autotunes loopback buffers far past macOS): bytes the kernel holds are bytes
+    // the relay can no longer watch drain. Hence a 32 MiB budget and a 20 MiB backlog read at about 1.6 MB/s.
+    r = await testRelay({ limits: { pingIntervalMs: 30_000, maxBufferedBytes: 32 * 1024 * 1024 } });
     const heartbeat = () => (r.relay as unknown as { heartbeat(): void }).heartbeat();
     const daemon = await r.daemon();
     const slow = await r.viewer(daemon.hub);
@@ -453,16 +456,30 @@ describe("limits (wire 6.3)", () => {
     const codes = new Map<string, number>();
     void slow.closed.then((c) => codes.set("slow", c.code));
     void dead.closed.then((c) => codes.set("dead", c.code));
-    // Both stop reading on their own; the slow one then reads about 400 KB/s by hand.
-    const slowSocket = (slow.ws as unknown as { _socket: Socket })._socket;
-    const resume = slowSocket.resume.bind(slowSocket);
-    slowSocket.resume = () => slowSocket;
-    slowSocket.pause();
-    pause(dead.ws);
+    // Both stop reading on their own; the slow one then reads by hand.
+    // Pausing only the raw socket is not enough: ws resumes it itself once its receiver drains (and then reads the
+    // ping and pongs). Pause through ws and stub `resume` so neither ever reads until the test says so.
+    const hold = (ws: WebSocket) => {
+      const socket = (ws as unknown as { _socket: Socket })._socket;
+      const resume = socket.resume.bind(socket);
+      socket.resume = () => socket;
+      ws.pause();
+      socket.pause();
+      const release = () => {
+        socket.resume = resume;
+        ws.resume();
+        socket.resume();
+      };
+      return { socket, release };
+    };
+    const slowHold = hold(slow.ws);
+    const slowSocket = slowHold.socket;
+    const deadHold = hold(dead.ws);
     const chunk = Buffer.alloc(64 * 1024, 3);
-    for (let i = 0; i < 48; i++) daemon.send(slowConn, chunk); // 3 MiB, under the 4 MiB budget
-    for (let i = 0; i < 16; i++) daemon.send(deadConn, chunk); // 1 MiB: more than the kernel takes
-    const reader = setInterval(() => slowSocket.read(Math.min(16 * 1024, slowSocket.readableLength) || 0), 40);
+    const slowChunks = 320; // 20 MiB, under the 32 MiB budget
+    for (let i = 0; i < slowChunks; i++) daemon.send(slowConn, chunk);
+    for (let i = 0; i < 16; i++) daemon.send(deadConn, chunk); // 1 MiB; the kernel may take it all, it never reads
+    const reader = setInterval(() => slowSocket.read(Math.min(64 * 1024, slowSocket.readableLength) || 0), 40);
     try {
       await sleep(500); // the backlog builds; the dead viewer's kernel buffers fill and stop
       heartbeat(); // both were alive: now pinged, pongs pending behind each backlog
@@ -470,19 +487,22 @@ describe("limits (wire 6.3)", () => {
       heartbeat(); // no pong from either; the slow one drained meanwhile, the dead one did not
       await sleep(1_000);
       heartbeat();
-      await until(() => r.relay.stats().viewers === 1, 5_000); // the relay terminated the dead one
+      // The relay terminated the dead one. On failure, say which viewer is still there.
+      await until(() => r.relay.stats().viewers === 1, 5_000).catch(() => {
+        throw new Error(`viewers=${r.relay.stats().viewers} closed=${JSON.stringify([...codes])}`);
+      });
       expect(codes.has("slow")).toBe(false);
-      (dead.ws as unknown as { _socket: Socket })._socket.resume(); // now it can read the end of its socket
+      deadHold.release(); // now it can read the end of its socket
       await until(() => codes.has("dead"), 5_000);
       expect(codes.get("dead")).toBe(1006);
     } finally {
       clearInterval(reader);
-      slowSocket.resume = resume;
-      slowSocket.resume();
+      deadHold.release();
+      slowHold.release();
     }
     let got = 0;
-    while (got < 48 * chunk.byteLength) got += (await slow.next(10_000)).byteLength;
-    expect(got).toBe(48 * chunk.byteLength);
+    while (got < slowChunks * chunk.byteLength) got += (await slow.next(10_000)).byteLength;
+    expect(got).toBe(slowChunks * chunk.byteLength);
     expect(codes.has("slow")).toBe(false);
   }, 30_000);
 
