@@ -141,7 +141,13 @@ export async function connectDaemon(relayUrl: string, options: ConnectDaemonOpti
   await opened;
   const challenge = await inbox.next();
   if (!("text" in challenge)) throw new Error("expected a challenge text frame");
-  const c = JSON.parse(challenge.text) as { relay_key_b64: string; nonce_b64: string };
+  const c = JSON.parse(challenge.text) as { type?: string; code?: string; relay_key_b64: string; nonce_b64: string };
+  if (c.type !== "challenge") {
+    // A refusal: the relay sends a status (relay.rate_limited) before its close frame instead of a challenge.
+    ws.terminate();
+    if (c.type === "status") throw new Error(`relay refused the daemon: ${c.code ?? "unknown status"}`);
+    throw new Error(`expected a challenge, got ${challenge.text}`);
+  }
   const relayKey = decodeB64Url(c.relay_key_b64, 32)!;
   const nonce = decodeB64Url(c.nonce_b64, 32)!;
   const proof = registerProof(key.privateKey, relayKey, {

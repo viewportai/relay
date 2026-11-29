@@ -4,7 +4,7 @@ import fs from "node:fs/promises";
 import net, { type Socket } from "node:net";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeAll, describe, expect, test } from "vitest";
+import { afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 import { openAdmission, tokenAdmission } from "../src/admission.js";
 import { createRelay, type Relay } from "../src/relay.js";
 import { SocketGuard } from "../src/sockets.js";
@@ -65,7 +65,7 @@ beforeAll(async () => {
 
 describe("pre-upgrade socket caps", () => {
   // Two peers on one host: the flood from ::1, the honest daemon from 127.0.0.1, both into a dual-stack listener.
-  test("idle half-requests from one IP past maxPendingSocketsPerIp are destroyed; an honest daemon still connects", async (ctx) => {
+  test("past maxPendingSocketsPerIp the oldest of that IP's pending sockets is evicted; other IPs are untouched", async (ctx) => {
     // Locally a host without IPv6 loopback skips this; on CI it must run, so a missing ::1 fails it.
     if (!ipv6) {
       if (process.env.CI) throw new Error("CI needs IPv6 loopback (::1) for the per-IP socket cap test");
@@ -80,7 +80,8 @@ describe("pre-upgrade socket caps", () => {
     const flood = Array.from({ length: 12 }, () => dial("::1", port, HALF_REQUEST));
     await until(() => flood.filter((f) => f.closed()).length >= 8);
     await sleep(200);
-    expect(flood.filter((f) => f.closed()).length).toBe(8); // the first 4 are held, every later one dropped
+    expect(flood.filter((f) => f.closed()).length).toBe(8); // each newcomer evicts the oldest: the last 4 are held
+    expect(flood.slice(8).some((f) => f.closed())).toBe(false);
     expect(pending(relay)).toBe(4);
     const daemon = await connectDaemon(`ws://127.0.0.1:${port}`, { origin, token: TOKEN });
     try {
@@ -93,7 +94,7 @@ describe("pre-upgrade socket caps", () => {
     await until(() => pending(relay!) === 0); // counts are released on close
   });
 
-  test("past maxPendingSockets new sockets are destroyed; closing the held ones frees room", async () => {
+  test("past maxPendingSockets the oldest pending socket anywhere is evicted, so a newcomer still connects", async () => {
     relay = createRelay({
       admission: openAdmission(),
       limits: { maxPendingSockets: 3, maxPendingSocketsPerIp: 100, headersTimeoutMs: 30_000 },
@@ -102,14 +103,71 @@ describe("pre-upgrade socket caps", () => {
     const held = Array.from({ length: 3 }, () => dial("127.0.0.1", port, HALF_REQUEST));
     await until(() => pending(relay!) === 3);
     const more = Array.from({ length: 3 }, () => dial("127.0.0.1", port, HALF_REQUEST));
-    await until(() => more.every((f) => f.closed()));
-    expect(held.some((f) => f.closed())).toBe(false);
-    await expect(connectDaemon(`ws://127.0.0.1:${port}`, { origin })).rejects.toThrow();
-    for (const f of held) f.socket.destroy();
-    await until(() => pending(relay!) === 0);
+    await until(() => held.every((f) => f.closed()));
+    await sleep(100);
+    expect(more.some((f) => f.closed())).toBe(false);
+    expect(pending(relay)).toBe(3);
     const daemon = await connectDaemon(`ws://127.0.0.1:${port}`, { origin });
     expect(relay.stats().daemons).toBe(1);
+    expect(more.filter((f) => f.closed()).length).toBe(1); // the daemon's socket evicted the oldest of these
     daemon.ws.terminate();
+  });
+
+  test("20 idle sockets that reconnect on close cannot lock a token holder on the same IP out", async () => {
+    relay = createRelay({ admission: tokenAdmission({ token: TOKEN }) }); // defaults: 16 pending per IP, 10 s
+    const { port, origin } = await relay.listen({ port: 0, host: "127.0.0.1" });
+    let stop = false;
+    let reconnects = 0;
+    const attacker = () => {
+      if (stop) return;
+      const socket = net.connect({ host: "127.0.0.1", port });
+      socket.on("error", () => {});
+      socket.resume();
+      socket.on("close", () => {
+        reconnects++;
+        setImmediate(attacker);
+      });
+      clients.push(socket);
+    };
+    try {
+      for (let i = 0; i < 20; i++) attacker();
+      await until(() => reconnects >= 20);
+      let attempts = 0;
+      let daemon: Awaited<ReturnType<typeof connectDaemon>> | undefined;
+      while (!daemon && attempts < 10) {
+        attempts++;
+        daemon = await connectDaemon(`ws://127.0.0.1:${port}`, { origin, token: TOKEN }).catch(() => undefined);
+        if (!daemon) await sleep(500);
+      }
+      expect(daemon).toBeDefined();
+      expect(attempts).toBeLessThanOrEqual(3);
+      expect(relay.stats().daemons).toBe(1);
+      daemon!.ws.terminate();
+    } finally {
+      stop = true;
+      for (const c of clients.splice(0)) c.destroy();
+    }
+  }, 20_000);
+
+  test("a socket that keeps sending /health is closed: responses carry Connection: close, and a hard lifetime backs it", async () => {
+    relay = createRelay({ admission: openAdmission(), limits: { headersTimeoutMs: 500, registerTimeoutMs: 500 } });
+    const { port } = await relay.listen({ port: 0, host: "127.0.0.1" });
+    const health = dial("127.0.0.1", port, "GET /health HTTP/1.1\r\nHost: relay.test\r\n\r\n");
+    let response = "";
+    health.socket.on("data", (chunk: Buffer) => {
+      response += chunk.toString("latin1");
+    });
+    const tick = setInterval(() => {
+      if (!health.closed()) health.socket.write("GET /health HTTP/1.1\r\nHost: relay.test\r\n\r\n");
+    }, 400);
+    try {
+      await until(() => health.closed(), 1_500); // lifetime here: headersTimeoutMs + registerTimeoutMs = 1 s
+      expect(response).toMatch(/^HTTP\/1\.1 200/);
+      expect(response.toLowerCase()).toContain("connection: close");
+      await until(() => pending(relay!) === 0);
+    } finally {
+      clearInterval(tick);
+    }
   });
 
   test("a socket that never finishes its headers is closed after headersTimeoutMs; a prompt request is answered", async () => {
@@ -120,7 +178,7 @@ describe("pre-upgrade socket caps", () => {
     await until(() => silent.closed() && half.closed(), 5_000);
     const res = await fetch(`http://127.0.0.1:${port}/health`);
     expect(res.status).toBe(200);
-    await until(() => pending(relay!) === 0, 10_000); // the keep-alive socket goes too
+    await until(() => pending(relay!) === 0); // no keep-alive: the response closed the socket
   });
 
   test("TLS: a socket that never starts its handshake is closed after headersTimeoutMs", async () => {
@@ -162,7 +220,7 @@ describe("pre-upgrade socket caps", () => {
     }
   });
 
-  test("refused sockets: the metric counts every one, the log writes one line per IP key per window", async () => {
+  test("evicted sockets: the metric counts every one, the log writes one line per IP key per window", async () => {
     const lines: { message: string; fields?: Record<string, unknown> }[] = [];
     const logger = {
       debug() {},
@@ -178,14 +236,18 @@ describe("pre-upgrade socket caps", () => {
       limits: { maxPendingSockets: 100, maxPendingSocketsPerIp: 1, headersTimeoutMs: 30_000 },
     });
     const { port } = await relay.listen({ port: 0, host: "127.0.0.1" });
+    const counters = () => (relay as unknown as { counters: Map<string, number> }).counters;
     dial("127.0.0.1", port, HALF_REQUEST);
     await until(() => pending(relay!) === 1);
     const N = 40;
-    const refused = Array.from({ length: N }, () => dial("127.0.0.1", port));
-    await until(() => refused.every((f) => f.closed()));
-    const counters = (relay as unknown as { counters: Map<string, number> }).counters;
-    expect(counters.get('relay_sockets_refused_total{reason="cap_ip"}')).toBe(N);
-    const refusedLines = () => lines.filter((l) => l.message === "socket_refused");
+    for (let i = 0; i < N; i++) {
+      // One at a time, so each newcomer evicts the one before it.
+      const next = dial("127.0.0.1", port);
+      await new Promise((resolve) => next.socket.once("connect", resolve));
+      await until(() => counters().get('relay_sockets_evicted_total{reason="cap_ip"}') === i + 1);
+    }
+    expect(pending(relay)).toBe(1);
+    const refusedLines = () => lines.filter((l) => l.message === "socket_evicted");
     expect(refusedLines()).toHaveLength(1);
     expect(refusedLines()[0]!.fields).toEqual({ reason: "cap_ip", ip: "127.0.0.1" });
     // The window closes: the heartbeat's sweep writes one summary carrying the rest, so the log still adds up to N.
@@ -209,35 +271,70 @@ describe("SocketGuard", () => {
     return s as unknown as Socket & { destroyed: boolean };
   };
 
-  test("caps per IP key (IPv6 /64) and in total, exempts trusted proxies per IP, releases on close and settle", () => {
-    const refused: string[] = [];
+  test("evicts the oldest per IP key (IPv6 /64) and in total, exempts trusted proxies per IP, releases on close and settle", () => {
+    const evicted: string[] = [];
     const guard = new SocketGuard({
       maxPendingPerIp: 2,
       maxPending: 5,
+      lifetimeMs: 60_000,
       exempt: (ip) => ip === "10.0.0.9",
-      refused: (reason) => refused.push(reason),
+      evicted: (reason) => evicted.push(reason),
     });
     const a1 = fake("2001:db8::1", 1);
     const a2 = fake("2001:db8::2", 2);
     const a3 = fake("2001:db8:0:0:ffff::3", 3); // same /64
     expect(guard.admit(a1)).toBe(true);
     expect(guard.admit(a2)).toBe(true);
-    expect(guard.admit(a3)).toBe(false);
-    expect(a3.destroyed).toBe(true);
-    expect(refused).toEqual(["cap_ip"]);
+    expect(guard.admit(a3)).toBe(true); // the newcomer gets in; the /64's oldest goes
+    expect([a1.destroyed, a2.destroyed, a3.destroyed]).toEqual([true, false, false]);
+    expect(evicted).toEqual(["cap_ip"]);
+    expect(guard.pending).toBe(2);
     // A trusted proxy carries many clients: no per-IP cap, but the total still binds.
     const p = [fake("10.0.0.9", 4), fake("10.0.0.9", 5), fake("10.0.0.9", 6)];
     for (const s of p) expect(guard.admit(s)).toBe(true);
     expect(guard.pending).toBe(5);
-    expect(guard.admit(fake("192.0.2.1", 7))).toBe(false);
-    expect(refused).toEqual(["cap_ip", "cap_total"]);
-    // Settling (became a session) and closing both free a slot exactly once.
-    guard.settle(a1);
-    a1.emit("close");
+    expect(evicted).toEqual(["cap_ip"]);
+    const b = fake("192.0.2.1", 7);
+    expect(guard.admit(b)).toBe(true); // total full: the oldest anywhere (a2) goes
+    expect(a2.destroyed).toBe(true);
+    expect(evicted).toEqual(["cap_ip", "cap_total"]);
+    expect(guard.pending).toBe(5);
+    // Settling (became a session) and closing both free a slot exactly once; a settled socket is never evicted.
+    guard.settle(a3);
+    a3.emit("close");
     expect(guard.pending).toBe(4);
     expect(guard.admit(fake("2001:db8::4", 8))).toBe(true);
-    (a2 as unknown as { destroy(): void }).destroy();
-    a2.emit("close");
+    expect(guard.pending).toBe(5);
+    (p[1] as unknown as { destroy(): void }).destroy();
     expect(guard.pending).toBe(4);
+    expect(a3.destroyed).toBe(false);
+    expect(evicted).toEqual(["cap_ip", "cap_total"]);
+  });
+
+  test("a pending socket is destroyed at the end of its lifetime; a settled one is not", () => {
+    vi.useFakeTimers();
+    try {
+      const evicted: string[] = [];
+      const guard = new SocketGuard({
+        maxPendingPerIp: 16,
+        maxPending: 512,
+        lifetimeMs: 1_000,
+        exempt: () => false,
+        evicted: (reason) => evicted.push(reason),
+      });
+      const idle = fake("192.0.2.1", 1);
+      const settled = fake("192.0.2.1", 2);
+      guard.admit(idle);
+      guard.admit(settled);
+      guard.settle(settled);
+      vi.advanceTimersByTime(999);
+      expect(idle.destroyed).toBe(false);
+      vi.advanceTimersByTime(1);
+      expect([idle.destroyed, settled.destroyed]).toEqual([true, false]);
+      expect(evicted).toEqual(["lifetime"]);
+      expect(guard.pending).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

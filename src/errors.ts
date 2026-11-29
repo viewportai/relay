@@ -2,6 +2,7 @@
 export const CLOSE = {
   normal: 1000,
   goingAway: 1001,
+  protocolError: 1002,
   unsupportedData: 1003,
   internalError: 1011,
   messageTooLarge: 1009,

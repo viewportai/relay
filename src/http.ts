@@ -8,8 +8,17 @@ interface HttpHost {
   renderMetrics(): string;
 }
 
+/**
+ * Every response closes its socket (`Connection: close`): without keep-alive a client cannot hold a socket open,
+ * still uncounted by the session caps, with a stream of cheap requests.
+ */
 const json = (res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) => {
-  res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store", ...headers });
+  res.writeHead(status, {
+    "content-type": "application/json",
+    "cache-control": "no-store",
+    connection: "close",
+    ...headers,
+  });
   res.end(JSON.stringify(body));
 };
 
@@ -46,12 +55,16 @@ export function createHttpHandler(host: HttpHost): (req: IncomingMessage, res: S
       if (!token || !timingSafeEqual(sha256(token), host.adminDigest)) {
         return json(res, 401, { ok: false }, { "www-authenticate": 'Bearer realm="viewport-relay"' });
       }
-      res.writeHead(200, { "content-type": "text/plain; version=0.0.4; charset=utf-8", "cache-control": "no-store" });
+      res.writeHead(200, {
+        "content-type": "text/plain; version=0.0.4; charset=utf-8",
+        "cache-control": "no-store",
+        connection: "close",
+      });
       res.end(host.renderMetrics());
       return;
     }
     if (path === "/v1/daemon" || path === "/v1/viewer") {
-      return json(res, 426, { ok: false }, { upgrade: "websocket", connection: "Upgrade" });
+      return json(res, 426, { ok: false }, { upgrade: "websocket", connection: "Upgrade, close" });
     }
     json(res, 404, { ok: false });
   };

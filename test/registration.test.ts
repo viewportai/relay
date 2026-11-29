@@ -96,7 +96,7 @@ describe("daemon registration (wire 6.1)", () => {
     const { socket, relayKey, nonce } = await challenged(r.url);
     socket.ws.send(JSON.stringify({ type: "register", daemon_key_b64: "x", proof_b64: "y" }));
     socket.ws.send(registerMessage(daemonKey(), relayKey, nonce, r.origin));
-    expect((await socket.closed).code).toBe(CLOSE.registerFailed);
+    expect((await socket.closed).code).toBe(CLOSE.protocolError); // the first, malformed attempt decided it
     expect(socket.messages).toHaveLength(1); // the challenge only
   });
 
@@ -147,19 +147,36 @@ describe("daemon registration (wire 6.1)", () => {
     expect(r.relay.stats().hubs).toBe(0);
   });
 
-  test("binary, malformed JSON or no answer before registration close with 4010", async () => {
+  test("only a bad proof is 4010: binary is 1003, malformed is 1002, no answer is 1011 (a daemon retries those)", async () => {
     const r = await start({ limits: { registerTimeoutMs: 100 } });
     const bin = await challenged(r.url);
     bin.socket.ws.send(Buffer.from([0x11, 0, 0, 0, 1, 9]));
-    expect((await bin.socket.closed).code).toBe(CLOSE.registerFailed);
+    expect((await bin.socket.closed).code).toBe(CLOSE.unsupportedData);
 
     const junk = await challenged(r.url);
     junk.socket.ws.send("{not json");
-    expect((await junk.socket.closed).code).toBe(CLOSE.registerFailed);
+    expect((await junk.socket.closed).code).toBe(CLOSE.protocolError);
+
+    const shape = await challenged(r.url);
+    shape.socket.ws.send(JSON.stringify({ type: "register", daemon_key_b64: "short", proof_b64: "short" }));
+    expect((await shape.socket.closed).code).toBe(CLOSE.protocolError);
 
     const silent = await challenged(r.url);
-    expect((await silent.socket.closed).code).toBe(CLOSE.registerFailed);
+    expect((await silent.socket.closed).code).toBe(CLOSE.internalError);
+
+    const wrong = await challenged(r.url);
+    const key = daemonKey();
+    wrong.socket.ws.send(registerMessage(key, wrong.relayKey, Buffer.alloc(32), r.origin)); // proof over another nonce
+    expect(await wrong.socket.closed).toEqual({ code: CLOSE.registerFailed, reason: "relay.register_failed" });
     await until(() => r.relay.stats().connections === 0);
+  });
+
+  test("connectDaemon throws a clear refusal when the relay answers with a status instead of a challenge", async () => {
+    const r = await start({ limits: { maxConnections: 1 } });
+    await r.daemon();
+    await expect(connectDaemon(r.url, { origin: r.origin })).rejects.toThrow(
+      "relay refused the daemon: relay.rate_limited",
+    );
   });
 
   test("re-registration with the same key replaces the hub; the old socket closes with 4009", async () => {

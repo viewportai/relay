@@ -22,7 +22,6 @@ import {
   FixedWindowRateLimiter,
   MAX_TIMER_MS,
   OffenderTable,
-  RecentTokens,
   type RelayLimits,
   resolveLimits,
 } from "./limits.js";
@@ -224,11 +223,10 @@ class RelayServer implements Relay {
   private readonly logger: Logger;
   private readonly clock: Clock;
   private readonly isTrustedProxy: (ip: string) => boolean;
-  /** Upgrades that passed admission, per IP key. */
-  private readonly limiter: FixedWindowRateLimiter;
-  /** Upgrades refused before or by admission, per IP key: without a token, and with one (DESIGN, SECURITY). */
-  private readonly failed: { anonymous: FixedWindowRateLimiter; token: FixedWindowRateLimiter };
-  private readonly recentTokens = new RecentTokens();
+  /** Upgrades that passed admission, per (IP key, token), refused later or not (DESIGN 6). */
+  private readonly admitted: FixedWindowRateLimiter;
+  /** Upgrades refused before or by admission, per IP key: past it refusals are 4008, then 429 (DESIGN 6). */
+  private readonly failed: FixedWindowRateLimiter;
   /** Keyed by (IP, hub): never by token, which many viewers may share, nor by IP alone (offices, CGNAT). */
   private readonly offenders: OffenderTable;
   private readonly slowDaemonMs: number;
@@ -269,21 +267,20 @@ class RelayServer implements Relay {
     }
     this.isTrustedProxy = trustedProxyMatcher(proxies);
     if (options.publicUrl !== undefined) this.publicOrigin = relayOrigin(options.publicUrl);
-    this.limiter = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
-    this.failed = {
-      anonymous: new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000),
-      token: new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000),
-    };
+    this.admitted = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
+    this.failed = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
     // The relay forgives one cut unless told otherwise; an explicit `graceStrikes: undefined` keeps that default.
     this.offenders = new OffenderTable({ graceStrikes: 1, ...definedOnly(options.backoff) });
     this.guard = new SocketGuard({
       maxPending: this.limits.maxPendingSockets,
       maxPendingPerIp: this.limits.maxPendingSocketsPerIp,
+      // Headers, then admission, each get their own timeout; this backstops both (keep-alive, slow requests).
+      lifetimeMs: Math.min(this.limits.headersTimeoutMs + this.limits.registerTimeoutMs, MAX_TIMER_MS),
       exempt: this.isTrustedProxy,
-      refused: (reason, ip) => {
-        this.count("relay_sockets_refused_total", { reason });
-        // One line per IP key (or one for the global cap) per window: a refused socket costs a peer nothing.
-        this.limitedLog("warn", "socket_refused", reason === "cap_total" ? "*" : limitKey(ip), { reason, ip });
+      evicted: (reason, ip) => {
+        this.count("relay_sockets_evicted_total", { reason });
+        // One line per IP key (or one for the global cap) per window: opening a socket costs a peer nothing.
+        this.limitedLog("warn", "socket_evicted", reason === "cap_total" ? "*" : limitKey(ip), { reason, ip });
       },
     });
     this.slowDaemonMs = options.slowDaemonMs ?? DEFAULT_SLOW_DAEMON_MS;
@@ -328,7 +325,8 @@ class RelayServer implements Relay {
       throw new RelayError("relay.invalid_config", "Set publicUrl (the URL daemons dial) to listen off loopback.");
     }
     // Sockets that never finish a request are closed after headersTimeoutMs (TLS: handshake too), and counted per IP
-    // and in total until they become a session: the session caps never see them.
+    // and in total until they become a session: the session caps never see them. Responses carry Connection: close,
+    // and SocketGuard ends any socket still pending after headersTimeoutMs + registerTimeoutMs.
     const headersTimeout = this.limits.headersTimeoutMs;
     const timeouts = {
       headersTimeout,
@@ -397,7 +395,8 @@ class RelayServer implements Relay {
       this.limitedLog("error", "request_failed", "*", {
         error: error instanceof Error ? error.message : String(error),
       });
-      if (!res.headersSent) res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" });
+      if (!res.headersSent)
+        res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store", connection: "close" });
       res.end(JSON.stringify({ ok: false }));
     }
   }
@@ -414,9 +413,8 @@ class RelayServer implements Relay {
         limits: this.limits,
         admission: this.admission,
         isTrustedProxy: this.isTrustedProxy,
-        limiter: this.limiter,
+        admitted: this.admitted,
         failed: this.failed,
-        recentTokens: this.recentTokens,
         now: () => this.clock.now(),
         wss: this.wss,
         originKnown: () => this.publicOrigin !== undefined,
@@ -508,7 +506,7 @@ class RelayServer implements Relay {
     session.ws.on("error", (error: Error & { code?: string }) => {
       if (session.done) return;
       // ws closes the socket itself on a protocol error; remember the code for the other side.
-      const code = error.code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH" ? CLOSE.messageTooLarge : 1002;
+      const code = error.code === "WS_ERR_UNSUPPORTED_MESSAGE_LENGTH" ? CLOSE.messageTooLarge : CLOSE.protocolError;
       if (session.kind === "viewer") this.dropViewer(session, code);
       else this.dropDaemon(session);
     });
@@ -562,9 +560,8 @@ class RelayServer implements Relay {
         s.ws.terminate();
       }
     }
-    this.limiter.sweep(now);
-    this.failed.anonymous.sweep(now);
-    this.failed.token.sweep(now);
+    this.admitted.sweep(now);
+    this.failed.sweep(now);
     for (const line of this.logLimit.sweep(now)) this.logger[line.level](line.event, line.fields);
     this.offenders.sweep(now);
   }
@@ -630,13 +627,28 @@ class RelayServer implements Relay {
     ws.send(challenge.message);
   }
 
-  private failRegister(session: DaemonSession, reason: string): void {
+  /**
+   * Registration failed. Only a register that cannot prove its key (wire 6.4: bad proof) gets 4010, which a daemon
+   * treats as fatal. A timeout is 1011 and a malformed or unexpected message 1002 or 1003, so the daemon retries.
+   */
+  private failRegister(
+    session: DaemonSession,
+    reason: "timeout" | "unexpected_frame" | "malformed" | "non_canonical_key" | "bad_proof",
+  ): void {
     if (session.done) return;
     this.count("relay_registrations_total", { result: reason });
     this.limitedLog("warn", "register_failed", limitKey(session.ip), { ip: session.ip, reason });
     session.challenge = undefined;
     this.release(session);
-    this.closeSocket(session, CLOSE.registerFailed);
+    const code =
+      reason === "timeout"
+        ? CLOSE.internalError
+        : reason === "unexpected_frame"
+          ? CLOSE.unsupportedData
+          : reason === "malformed"
+            ? CLOSE.protocolError
+            : CLOSE.registerFailed;
+    this.closeSocket(session, code);
   }
 
   private onDaemonMessage(session: DaemonSession, data: Buffer, isBinary: boolean) {

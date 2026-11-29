@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "vitest";
 import { tokenAdmission } from "../src/admission.js";
 import { CLOSE } from "../src/errors.js";
 import { daemonKey, type TestRelay, testRelay } from "../src/testing/index.js";
-import { raw, TOKEN, VIEWER_TOKEN } from "./helpers.js";
+import { DAEMON_TOKEN, raw, TOKEN, VIEWER_TOKEN } from "./helpers.js";
 
 let r: TestRelay | undefined;
 afterEach(async () => {
@@ -31,7 +31,7 @@ async function attempt(url: string, hub: string, token?: string): Promise<string
   }
 }
 
-describe("upgrade rate: failed and admitted upgrades have separate per-IP budgets", () => {
+describe("upgrade rate: refusals per IP, admitted upgrades per (IP, token)", () => {
   test("a tokenless flood from an IP never locks out a token holder on the same IP", async () => {
     r = await testRelay({ admission: tokenAdmission({ token: TOKEN }) }); // default: 120 a minute per IP
     const hub = daemonKey().hub;
@@ -48,26 +48,85 @@ describe("upgrade rate: failed and admitted upgrades have separate per-IP budget
     expect(counters.get('relay_upgrades_total{role="viewer",result="unauthorized"}')).toBe(120);
   });
 
-  test("the failed budget still limits: tokenless and guessed tokens are refused past it, apart from each other", async () => {
+  test("refusals and admitted upgrades have separate budgets; a correct token is always checked", async () => {
     r = await testRelay({
       admission: tokenAdmission({ token: TOKEN, viewers: [VIEWER_TOKEN] }),
       limits: { upgradesPerMinutePerIp: 3 },
     });
     const hub = daemonKey().hub;
-    expect(await attempt(r.url, hub, TOKEN)).toBe("relay.hub_offline"); // admitted 1
+    expect(await attempt(r.url, hub, TOKEN)).toBe("relay.hub_offline"); // TOKEN admitted 1
     for (let i = 0; i < 3; i++) expect(await attempt(r.url, hub)).toBe(CLOSE.unauthorized);
-    expect(await attempt(r.url, hub)).toBe(CLOSE.rateLimited); // tokenless budget spent
-    // A tokenless flood leaves upgrades with a token alone, new tokens included.
-    for (let i = 0; i < 3; i++) expect(await attempt(r.url, hub, WRONG)).toBe(CLOSE.unauthorized);
-    expect(await attempt(r.url, hub, WRONG)).toBe(CLOSE.rateLimited); // guessing budget spent: no more guesses
-    // Past the guessing budget only tokens already admitted from this IP reach admission.
-    expect(await attempt(r.url, hub, TOKEN)).toBe("relay.hub_offline"); // admitted 2
-    expect(await attempt(r.url, hub, VIEWER_TOKEN)).toBe(CLOSE.rateLimited);
-    expect(await attempt(r.url, hub, TOKEN)).toBe("relay.hub_offline"); // admitted 3
-    // The admitted budget still binds token holders.
+    expect(await attempt(r.url, hub)).toBe(CLOSE.rateLimited); // failed budget spent: refusals are rate-limited
+    expect(await attempt(r.url, hub, WRONG)).toBe(CLOSE.rateLimited); // wrong tokens share it
+    // A token never admitted from this IP before is still checked and admitted.
+    expect(await attempt(r.url, hub, VIEWER_TOKEN)).toBe("relay.hub_offline");
+    expect(await attempt(r.url, hub, TOKEN)).toBe("relay.hub_offline"); // TOKEN admitted 2
+    expect(await attempt(r.url, hub, TOKEN)).toBe("relay.hub_offline"); // TOKEN admitted 3
+    // The admitted budget binds per (IP, token): TOKEN is spent, VIEWER_TOKEN is not.
     expect(await attempt(r.url, hub, TOKEN)).toBe(CLOSE.rateLimited);
+    expect(await attempt(r.url, hub, VIEWER_TOKEN)).toBe("relay.hub_offline");
     const counters = (r.relay as unknown as { counters: Map<string, number> }).counters;
-    expect(counters.get('relay_upgrades_total{role="viewer",result="rate_limited_failed"}')).toBe(3);
+    expect(counters.get('relay_upgrades_total{role="viewer",result="rate_limited_failed"}')).toBe(2);
     expect(counters.get('relay_upgrades_total{role="viewer",result="rate_limited"}')).toBe(1);
+  });
+
+  test("125 wrong-token dials, then a daemon whose token was never admitted (as after a restart) registers", async () => {
+    r = await testRelay({ admission: tokenAdmission({ daemons: [DAEMON_TOKEN], viewers: [VIEWER_TOKEN] }) });
+    const codes: (string | number)[] = [];
+    for (let i = 0; i < 125; i++) codes.push(await attempt(r.url, daemonKey().hub, WRONG));
+    expect(codes.slice(0, 120).every((c) => c === CLOSE.unauthorized)).toBe(true);
+    expect(codes.slice(120).every((c) => c === CLOSE.rateLimited)).toBe(true);
+    const daemon = await r.daemon({ token: DAEMON_TOKEN });
+    expect(r.relay.stats().daemons).toBe(1);
+    const viewer = await r.viewer(daemon.hub, { token: VIEWER_TOKEN });
+    await viewer.online();
+  });
+
+  test("a valid token whose upgrades keep being refused is rate-limited: 4008, then plain 429", async () => {
+    r = await testRelay({ admission: tokenAdmission({ daemons: [DAEMON_TOKEN], viewers: [VIEWER_TOKEN] }) });
+    /** Codes for `n` dials, run-length encoded: [[code, count], ...]. */
+    const runs = async (dial: () => Promise<string | number>, n: number) => {
+      const out: [string | number, number][] = [];
+      for (let i = 0; i < n; i++) {
+        const code = await dial();
+        const last = out.at(-1);
+        if (last && last[0] === code) last[1]++;
+        else out.push([code, 1]);
+      }
+      return out;
+    };
+    // Admitted, then refused (no hub id): every dial spends the admitted budget of (IP, VIEWER_TOKEN).
+    const noHub = async () => {
+      const v = raw(`${r!.url}/v1/viewer`, { headers: { authorization: `Bearer ${VIEWER_TOKEN}` } });
+      try {
+        await v.opened;
+      } catch (error) {
+        return (error as Error).message;
+      }
+      return (await v.closed).code;
+    };
+    expect(await runs(noHub, 400)).toEqual([
+      [CLOSE.hubUnknown, 120],
+      [CLOSE.rateLimited, 120],
+      ["HTTP 429", 160],
+    ]);
+    // Refused by admission (a viewer token on the daemon path): the failed budget, the same shape.
+    const wrongRole = async () => {
+      const v = raw(`${r!.url}/v1/daemon`, { headers: { authorization: `Bearer ${VIEWER_TOKEN}` } });
+      try {
+        await v.opened;
+      } catch (error) {
+        return (error as Error).message;
+      }
+      return (await v.closed).code;
+    };
+    expect(await runs(wrongRole, 400)).toEqual([
+      [CLOSE.forbidden, 120],
+      [CLOSE.rateLimited, 120],
+      ["HTTP 429", 160],
+    ]);
+    // Neither budget is the daemon token's: it still registers from the same IP.
+    await r.daemon({ token: DAEMON_TOKEN });
+    expect(r.relay.stats().daemons).toBe(1);
   });
 });

@@ -136,19 +136,6 @@ export class FixedWindowRateLimiter {
     };
   }
 
-  /** The decision a `hit` now would get if it were not counted. */
-  peek(key: string, now: number): RateDecision {
-    const bucket = this.buckets.get(key);
-    if (!bucket || now - bucket.windowStartMs >= this.windowMs || bucket.count < this.maxPerWindow) {
-      return { allowed: true };
-    }
-    return {
-      allowed: false,
-      retryAfterMs: Math.max(1, bucket.windowStartMs + this.windowMs - now),
-      overBy: bucket.count - this.maxPerWindow,
-    };
-  }
-
   sweep(now: number): void {
     for (const [key, bucket] of this.buckets) {
       if (now - bucket.windowStartMs >= this.windowMs) this.buckets.delete(key);
@@ -157,38 +144,6 @@ export class FixedWindowRateLimiter {
 
   get size(): number {
     return this.buckets.size;
-  }
-}
-
-/**
- * Digests of tokens admitted recently, per IP key. When an IP has used up its budget of failed upgrades with a token
- * (a guessing run), only tokens already admitted from that IP still reach admission, so token holders who were
- * connected before the run can reconnect. Bounded: `maxKeys` IP keys (least recently admitted evicted first), and
- * `perKey` digests per key.
- */
-export class RecentTokens {
-  private readonly keys = new Map<string, string[]>();
-
-  constructor(
-    private readonly maxKeys = 10_000,
-    private readonly perKey = 8,
-  ) {}
-
-  remember(key: string, digest: string): void {
-    const list = (this.keys.get(key) ?? []).filter((d) => d !== digest);
-    list.push(digest);
-    if (list.length > this.perKey) list.shift();
-    this.keys.delete(key);
-    this.keys.set(key, list);
-    while (this.keys.size > this.maxKeys) this.keys.delete(this.keys.keys().next().value!);
-  }
-
-  has(key: string, digest: string): boolean {
-    return this.keys.get(key)?.includes(digest) ?? false;
-  }
-
-  get size(): number {
-    return this.keys.size;
   }
 }
 
