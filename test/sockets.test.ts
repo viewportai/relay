@@ -161,6 +161,39 @@ describe("pre-upgrade socket caps", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  test("refused sockets: the metric counts every one, the log writes one line per IP key per window", async () => {
+    const lines: { message: string; fields?: Record<string, unknown> }[] = [];
+    const logger = {
+      debug() {},
+      info() {},
+      warn: (message: string, fields?: Record<string, unknown>) => lines.push({ message, fields }),
+      error() {},
+    };
+    let now = 1_000_000;
+    relay = createRelay({
+      admission: openAdmission(),
+      logger,
+      clock: { now: () => now },
+      limits: { maxPendingSockets: 100, maxPendingSocketsPerIp: 1, headersTimeoutMs: 30_000 },
+    });
+    const { port } = await relay.listen({ port: 0, host: "127.0.0.1" });
+    dial("127.0.0.1", port, HALF_REQUEST);
+    await until(() => pending(relay!) === 1);
+    const N = 40;
+    const refused = Array.from({ length: N }, () => dial("127.0.0.1", port));
+    await until(() => refused.every((f) => f.closed()));
+    const counters = (relay as unknown as { counters: Map<string, number> }).counters;
+    expect(counters.get('relay_sockets_refused_total{reason="cap_ip"}')).toBe(N);
+    const refusedLines = () => lines.filter((l) => l.message === "socket_refused");
+    expect(refusedLines()).toHaveLength(1);
+    expect(refusedLines()[0]!.fields).toEqual({ reason: "cap_ip", ip: "127.0.0.1" });
+    // The window closes: the heartbeat's sweep writes one summary carrying the rest, so the log still adds up to N.
+    now += 60_000;
+    (relay as unknown as { heartbeat(): void }).heartbeat();
+    expect(refusedLines()).toHaveLength(2);
+    expect(refusedLines()[1]!.fields).toMatchObject({ reason: "cap_ip", suppressed: N - 1 });
+  });
 });
 
 describe("SocketGuard", () => {

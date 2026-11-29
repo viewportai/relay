@@ -35,6 +35,9 @@ Nothing here is published yet.
   server `listen()` creates: 16 per IP and 512 in all (`maxPendingSocketsPerIp`, `maxPendingSockets`), with headers
   and the TLS handshake due within `headersTimeoutMs` (10 s) and `server.maxConnections` set.
 - A startup warning (`cleartext_public_url`) when the public URL is plain `ws://` off loopback.
+- Log lines a peer can trigger at will (`socket_refused`, `admission_error`, `admission_timeout`,
+  `register_failed`, `daemon_refused_no_origin`, `upgrade_failed`, `request_failed`, `server_error`) are limited to
+  one per IP key (or one in all) per minute, carrying a `suppressed` count; metrics still count every event.
 - `viewport-relay` CLI: flags with `VIEWPORT_RELAY_*` environment twins, direct TLS, trusted proxies, limit
   overrides, JSON logs on stderr that never include tokens. Refuses to start without a token unless `--open` on
   loopback.

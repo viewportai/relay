@@ -68,6 +68,8 @@ interface UpgradeHost {
   /** Milliseconds a viewer from this IP must still wait to attach to this hub after cuts (slow consumer), or 0. */
   backoff(ip: string, hub: string): number;
   warn(message: string, fields: Record<string, unknown>): void;
+  /** A warning any peer can trigger repeatedly: rate-limited per IP key (one line per window, with a count). */
+  limitedWarn(message: string, ip: string, fields: Record<string, unknown>): void;
   /** Aborted when the relay closes; handed to admission (with the admission deadline). */
   signal?: AbortSignal;
   accept(role: Role, ws: WebSocket, context: { ip: string; hub?: string; principal?: string }): void;
@@ -207,7 +209,7 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
     ]);
   } catch (error) {
     const timeout = error instanceof AdmissionTimeout;
-    host.warn(timeout ? "admission_timeout" : "admission_error", {
+    host.limitedWarn(timeout ? "admission_timeout" : "admission_error", ip, {
       role,
       ip,
       error: error instanceof Error ? error.message : String(error),
@@ -225,7 +227,7 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
   }
   if (role === "viewer" && !hub) return reject("hub_unknown", CLOSE.hubUnknown);
   if (role === "daemon" && !host.originKnown()) {
-    host.warn("daemon_refused_no_origin", { ip });
+    host.limitedWarn("daemon_refused_no_origin", ip, { ip });
     return reject("no_origin", CLOSE.internalError);
   }
 

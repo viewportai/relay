@@ -25,6 +25,7 @@ import {
   type RelayLimits,
   resolveLimits,
 } from "./limits.js";
+import { type LimitedLevel, LogLimiter } from "./loglimit.js";
 import { type Challenge, createChallenge, relayOrigin, verifyRegister } from "./register.js";
 import { isLoopbackHost, isLoopbackOrigin, limitKey, sha256, trustedProxyMatcher } from "./security.js";
 import { SocketGuard } from "./sockets.js";
@@ -245,6 +246,8 @@ class RelayServer implements Relay {
   private readonly closing = new AbortController();
   /** Sockets not yet a session, on the server `listen` creates. */
   private readonly guard: SocketGuard;
+  /** Log lines any peer can trigger at will are limited per IP key and window; metrics stay exact. */
+  private readonly logLimit = new LogLimiter();
 
   constructor(options: RelayOptions) {
     this.limits = resolveLimits(options.limits);
@@ -269,7 +272,8 @@ class RelayServer implements Relay {
       exempt: this.isTrustedProxy,
       refused: (reason, ip) => {
         this.count("relay_sockets_refused_total", { reason });
-        this.logger.warn("socket_refused", { reason, ip });
+        // One line per IP key (or one for the global cap) per window: a refused socket costs a peer nothing.
+        this.limitedLog("warn", "socket_refused", reason === "cap_total" ? "*" : limitKey(ip), { reason, ip });
       },
     });
     this.slowDaemonMs = options.slowDaemonMs ?? DEFAULT_SLOW_DAEMON_MS;
@@ -348,7 +352,7 @@ class RelayServer implements Relay {
     });
     // After listen, a server error (EMFILE on accept, for one) is logged, never an uncaught exception.
     server.on("error", (error: Error & { code?: string }) => {
-      this.logger.error("server_error", { code: error.code, error: error.message });
+      this.limitedLog("error", "server_error", "*", { code: error.code, error: error.message });
     });
     this.server = server;
     const port = (server.address() as AddressInfo).port;
@@ -380,7 +384,9 @@ class RelayServer implements Relay {
     try {
       this.requestHandler(req, res);
     } catch (error) {
-      this.logger.error("request_failed", { error: error instanceof Error ? error.message : String(error) });
+      this.limitedLog("error", "request_failed", "*", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ ok: false }));
     }
@@ -418,6 +424,7 @@ class RelayServer implements Relay {
           return wait;
         },
         warn: (message, fields) => this.logger.warn(message, fields),
+        limitedWarn: (message, ip, fields) => this.limitedLog("warn", message, limitKey(ip), fields),
         signal: this.closing.signal,
         refused: () => this.upgrading.delete(socket),
         accept: (role, ws, context) => {
@@ -431,7 +438,9 @@ class RelayServer implements Relay {
       socket,
       head,
     ).catch((error: unknown) => {
-      this.logger.error("upgrade_failed", { error: error instanceof Error ? error.message : String(error) });
+      this.limitedLog("error", "upgrade_failed", "*", {
+        error: error instanceof Error ? error.message : String(error),
+      });
       socket.destroy();
     });
   }
@@ -542,6 +551,7 @@ class RelayServer implements Relay {
       }
     }
     this.limiter.sweep(now);
+    for (const line of this.logLimit.sweep(now)) this.logger[line.level](line.event, line.fields);
     this.offenders.sweep(now);
   }
 
@@ -609,7 +619,7 @@ class RelayServer implements Relay {
   private failRegister(session: DaemonSession, reason: string): void {
     if (session.done) return;
     this.count("relay_registrations_total", { result: reason });
-    this.logger.warn("register_failed", { ip: session.ip, reason });
+    this.limitedLog("warn", "register_failed", limitKey(session.ip), { ip: session.ip, reason });
     session.challenge = undefined;
     this.release(session);
     this.closeSocket(session, CLOSE.registerFailed);
@@ -1044,6 +1054,13 @@ class RelayServer implements Relay {
   }
 
   // ── metrics ────────────────────────────────────────────────────────────────
+
+  /** A log line a peer can trigger repeatedly: at most one per (event, key) per minute, carrying `suppressed`. */
+  private limitedLog(level: LimitedLevel, event: string, key: string, fields: Record<string, unknown>): void {
+    const line = this.logLimit.take(level, event, key, this.clock.now(), fields);
+    if (!line) return;
+    this.logger[level](event, line.suppressed > 0 ? { ...fields, suppressed: line.suppressed } : fields);
+  }
 
   private count(metric: string, labels: Record<string, string> = {}, by = 1): void {
     const key = `${metric}${labelText(labels)}`;
