@@ -305,12 +305,14 @@ The approvals hook is how a human (or a policy engine such as Viewport HITL) dec
    that ends first resolves its open approvals as `deny` with `resolved_by: "session_ended"`.
 6. `updated_input` replaces the tool input when the runner supports it (`capabilities.updated_input`; Claude Code
    does). Runners that do not reject it with `daemon.updated_input_unsupported` and the approval stays open.
-7. `action_digest` binds a decision to what the human saw. Every `allow` must carry it: an allow without it, or
+7. `action_digest` binds a decision to one exact action, which catches answers sent to the wrong approval and
+   actions that changed (races). Every `allow` must carry it: an allow without it, or
    with one that differs from the approval's digest, fails with `daemon.approval_action_mismatch` and the approval
    stays open. A `deny` may leave it out (when given, it must match). The viewer echoes the `action_digest` from
    `pending_approvals`, `approval_requested` or `approval.get`; it never needs to compute one.
    The digest is `"sha256:"` + lowercase hex of SHA-256 over the JCS (RFC 8785) encoding of the full action
-   `{ tool_name, args, call_id? }`.
+   `{ tool_name, args, call_id? }`. The daemon cannot know what a viewer displayed: a viewer that echoes the digest
+   of args it showed as `{}` gets its allow accepted. Showing the full action is the viewer's duty (step 9).
 8. `actor` (at most 128 characters, the same character rules as peer names) is who the viewer says decided, for
    example the human behind a shared Console. The daemon records and echoes it but cannot verify it: the
    authenticated identity is `resolved_by`.
@@ -318,9 +320,10 @@ The approvals hook is how a human (or a policy engine such as Viewport HITL) dec
    `pending_approvals` carry `args: {}` and `args_truncated: true`, with the digest of the full action.
    `approval.get` returns the JCS encoding of the full action in chunks of at most 32 KiB (`chunk_b64`, from byte
    `offset`, `more` until `offset + chunk length = total_bytes`). The viewer joins the chunks, parses them, checks the
-   digest, and shows and answers it like any other approval. Because every allow carries the digest of the whole
-   action (step 7), nobody approves args they never saw: not args over 16 KiB, not args a `SessionInfo` blanked
-   from 2 KiB (3.6), not a `tool_name` or `call_id` an event cut (3.7). `approval.get` works for open approvals and for
+   digest, and shows and answers it like any other approval. A viewer must not allow an action whose args it showed
+   truncated (over 16 KiB here, over 2 KiB inside a `SessionInfo` (3.6), or fields an event cut (3.7)) without
+   first fetching the full action with `approval.get` and showing it. The daemon cannot enforce this; the reference
+   client (`RemoteSession.approve`) does, by refusing to allow an action it has seen only truncated. `approval.get` works for open approvals and for
    resolved ones whose session is still stored; otherwise it fails with `daemon.approval_not_found`.
 
 ## 4. L2: channel
@@ -650,5 +653,6 @@ Additive changes since the first `v1` draft:
   under `child_isolation: "home"` with a working sandbox. Optional: older daemons leave it out and older clients
   ignore it. The relay repo vendors this document (`scripts/refresh-daemon-wire.sh`) and needs the same sync.
 - Breaking for clients, within v1 before its first release: `approval.respond` with `decision: "allow"` requires
-  `action_digest` at every size (3.8 step 7). It was required only above 16 KiB, which let an allow approve args a
-  `SessionInfo` had shown as `{}`. Clients echo the digest the daemon already sends.
+  `action_digest` at every size (3.8 step 7). It was required only above 16 KiB. Clients echo the digest the daemon
+  already sends. The digest binds the answer to one exact action; it does not prove what the viewer displayed, so
+  viewers fetch and show truncated actions before allowing (3.8 step 9).
