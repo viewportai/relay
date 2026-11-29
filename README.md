@@ -53,7 +53,8 @@ corepack pnpm exec tsup           # builds dist/, including the viewport-relay C
 ```
 
 A [`Dockerfile`](Dockerfile) exists (multi-stage, `node:22-alpine`, runs as `node`, health check on `/health`). It
-builds in CI (build-only); the container's runtime and healthcheck are not verified.
+is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`, whose last run was green; nothing builds
+it on push, and the container's runtime and healthcheck are not verified.
 
 ## Getting started in 5 minutes
 
@@ -89,7 +90,7 @@ Steps 1 to 3 need only this repo, built as above. Step 4 is optional and needs t
    node --experimental-strip-types examples/ts/route-bytes/main.ts   # or one, against dist/
    ```
 
-   Node prints a one-line `ExperimentalWarning` about type stripping for a single run; it is safe to ignore.
+   Older Node 22 releases may print a one-line `ExperimentalWarning` about type stripping; it is safe to ignore.
 
 4. Optional, needs the daemon repo: connect a real daemon. In [Viewport Daemon](https://github.com/viewportai/daemon),
    `connectRelay` registers a daemon's hub on a relay. Its `pair-relay` example pairs a viewer and streams a
@@ -228,7 +229,7 @@ v0.1, unreleased.
 | `@viewportai/relay/testing`: `testRelay()`, fake daemon and viewer | Built |
 | Examples (5, run in `make check`) | Built |
 | Adversarial security review of the limits | In review |
-| Container image (builds in CI, build-only; runtime and healthcheck not verified) | Planned |
+| Container image (manual build-only workflow, last run green; runtime and healthcheck not verified) | Planned |
 | Multi-instance relays behind a shared backplane | Planned |
 | npm release | Planned |
 

@@ -15,6 +15,8 @@ Usage: viewport-relay [options]
   --daemon-token <t>     admits daemons (repeatable)          VIEWPORT_RELAY_DAEMON_TOKENS (comma separated)
   --viewer-token <t>     admits viewers (repeatable)          VIEWPORT_RELAY_VIEWER_TOKENS (comma separated)
   --open                 no tokens; loopback only, never proxied or cross-origin
+                         every local process is admitted, sandboxed agents included: they can register hubs
+                         and fill viewer slots (not read channels); development only
   --host <h>             default 127.0.0.1                    VIEWPORT_RELAY_HOST
   --port <n>             default 7072                         VIEWPORT_RELAY_PORT
   --public-url <url>     the URL daemons dial (wss://...)     VIEWPORT_RELAY_PUBLIC_URL

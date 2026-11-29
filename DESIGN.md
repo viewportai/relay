@@ -16,7 +16,8 @@ node dist/bin.js     # from source; listens on 127.0.0.1:7072; the token admits 
 ```
 
 After the first release the same CLI ships as `npx @viewportai/relay` and as a container image built from the
-`Dockerfile`, which builds in CI (build-only); the container's runtime and healthcheck are not verified.
+`Dockerfile`. It is built by a manual (`workflow_dispatch`), build-only workflow, `image.yml`, whose last run was
+green; nothing builds it on push, and the container's runtime and healthcheck are not verified.
 
 The snippets below are regions of the examples that `make examples` runs; `make docs` keeps them identical.
 Off loopback, `publicUrl` is required ([`listen-modes`](examples/ts/listen-modes/main.ts)):
@@ -245,9 +246,9 @@ Bob = relay ephemeral). All hex.
 - [x] Examples: 5, keyless, run by `make examples`; `make docs` keeps README and DESIGN fences equal to example regions
 - [x] Tooling: pnpm, biome, tsup, publint, attw, `make check` green; CI on Node 22, 24 and 26, the examples against
       `dist/` on Node 22.0.0 (the runtime minimum), and the wire contract against the daemon's, vendored at a named commit
-      (actions not yet pinned by SHA); `image.yml` manual only and build-only until release
+      (actions pinned by commit SHA); `image.yml` manual only and build-only until release
 - [x] Repo hygiene: README, CONTRIBUTING, CODE_OF_CONDUCT, SECURITY, LICENSE, CHANGELOG, issue and PR templates
-- [x] Dockerfile builds in CI (build-only)
+- [x] Dockerfile builds in the manual, build-only `image.yml` workflow (last run green)
 - [ ] Container runtime and healthcheck verified
 - [ ] Adversarial security review of the limits signed off as clean
 - [ ] docs.getviewport.com/relay pages checked against this build (some still describe the hosted-era Redis backplane)

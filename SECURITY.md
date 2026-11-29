@@ -16,7 +16,7 @@ reporters in the release notes unless you prefer otherwise.
 
 ## Supported versions
 
-Security fixes land on the latest minor release; until the first release, on `main`.
+Security fixes land on the latest minor release; until the first release, on the default branch.
 The hosted-era relay protocol that predates wire v1 (earlier history in this repo) is not supported.
 
 ## Scope
@@ -31,6 +31,11 @@ way to read or alter a channel.
 - **`--open` behind a proxy.** `--open` (`openAdmission()`) admits anyone whose socket comes from loopback. It refuses
   requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, or a non-loopback `Origin`, but a reverse proxy on
   the same host that strips those headers makes every client look local. Never put an `--open` relay behind a proxy.
+- **`--open` admits every local process.** "Anyone on loopback" includes the daemon's sandboxed agents and any other
+  program on the machine. On an `--open` dev relay they can fill viewer slots and register hubs (each under a key
+  they hold), which can deny service to the honest daemon and viewers. They cannot read or alter a channel: channels
+  are end-to-end encrypted between daemon and viewer, and a hub id is bound to the daemon's key. Use tokens whenever
+  something on the machine should not be able to do that.
 - **IPv6 /48 bypass of per-IP caps.** Per-IP limits (sessions, sockets before upgrade, upgrade rate, backoff) key an
   IPv6 client by its /64. One holder of a /48 has 65,536 /64 keys, so those caps do not bound it; the global caps
   and the relay-wide buffer budget do.
@@ -59,6 +64,10 @@ way to read or alter a channel.
 - **A plain `ws://` public URL sends tokens in cleartext.** Off loopback, daemons and viewers dialing a `ws://` URL
   send their relay token unencrypted. The relay warns at startup (`cleartext_public_url`); use `wss://`, with TLS on
   the relay (`--tls-cert`, `--tls-key`) or at a terminator in front of it.
+- **The browser token travels in a request header that infrastructure may log.** Browsers cannot set
+  `Authorization` on a WebSocket, so a browser viewer sends its token as `Sec-WebSocket-Protocol: viewport.relay.v1,
+  auth.<token>`. Reverse proxies, load balancers and CDNs may log that header even when they redact `Authorization`.
+  Configure them not to log it, and give browsers viewer tokens only, never a token that also admits daemons.
 - **Tokens on the command line are visible.** `--token`, `--daemon-token`, `--viewer-token` and `--admin-token` show
   up in `ps` for every user on the machine. Use their environment twins (`VIEWPORT_RELAY_TOKEN` and the rest).
 - **Embedders must cap sockets before the upgrade themselves.** The relay's limits on sockets that have not reached
