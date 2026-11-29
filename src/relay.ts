@@ -678,7 +678,9 @@ class RelayServer implements Relay {
       hub,
       // Salted per relay process and per hub: a daemon can rate limit by it, but cannot reverse it or
       // correlate a viewer across hubs (wire 6.1 `open`).
-      ipHash: createHmac("sha256", this.ipSalt).update(hubId).update("\0").update(ip).digest("hex"),
+      // Keyed like the per-IP limits (an IPv6 client by its /64), so a daemon rate limiting by ip_hash sees one
+      // holder of a /64 as one client too.
+      ipHash: createHmac("sha256", this.ipSalt).update(hubId).update("\0").update(limitKey(ip)).digest("hex"),
       conn: undefined,
       queued: 0,
       queuedOn: undefined,
@@ -945,12 +947,12 @@ class RelayServer implements Relay {
    * Viewer socket gone or refused. The daemon hears a `close` frame with the code. `closeSocket` is set when the
    * relay itself ends the socket (slow consumer, text frame); otherwise the socket is already closing.
    */
-  private dropViewer(viewer: ViewerSession, code: number, closeSocket = false): void {
+  private dropViewer(viewer: ViewerSession, code: number, closeSocket = false, strike = true): void {
     if (viewer.done) return;
     viewer.done = true;
     viewer.held = [];
     viewer.heldBytes = 0;
-    if (closeSocket && code === CLOSE.slowConsumer) this.strike(viewer);
+    if (strike && closeSocket && code === CLOSE.slowConsumer) this.strike(viewer);
     this.detachViewer(viewer);
     const daemon = viewer.hub.daemon;
     if (viewer.conn !== undefined && daemon && daemon.conns.get(viewer.conn) === viewer) {
@@ -1003,7 +1005,8 @@ class RelayServer implements Relay {
       total -= bytes;
       this.count("relay_memory_sheds_total", { role: s.kind });
       this.logger.warn("relay_memory_shed", { role: s.kind, ip: s.ip, bytes, total, budget });
-      if (s.kind === "viewer") this.dropViewer(s, CLOSE.slowConsumer, true);
+      // No backoff strike: the relay as a whole is over budget, which says nothing about this viewer's behavior.
+      if (s.kind === "viewer") this.dropViewer(s, CLOSE.slowConsumer, true, false);
       else this.dropDaemon(s, CLOSE.slowConsumer);
       s.ws.terminate();
     }

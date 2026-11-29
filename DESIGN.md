@@ -149,7 +149,7 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     Upgrades still waiting on admission count toward the total cap. Admission has `registerTimeoutMs` (10 s) to
     answer; past it the socket is closed with 1011 and the signal admission got is aborted.
   - Per-IP limits (connections, upgrade rate, backoff) key an IPv4 client by its address and an IPv6 client by its
-    /64, since one holder usually gets a whole /64. `ip_hash` still uses the full address.
+    /64, since one holder usually gets a whole /64. `ip_hash` is keyed the same way.
   - The client IP is the socket peer unless that peer is listed in `trustedProxies`. Behind a proxy that is not
     listed, every client has the proxy's address, so per-IP limits silently become global: one busy client can use
     up the proxy's 50 connections or 120 upgrades a minute for everyone. The relay logs `proxy_headers_untrusted`
@@ -160,7 +160,11 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - A daemon `close` reaches the viewer as 4100 with the daemon's reason (clipped to 123 bytes), whatever code the
     daemon put in the frame. A viewer text frame is closed with 1003. A throwing admission, or a daemon arriving
     while the relay has no known origin, is closed with 1011.
-  - `ip_hash` = HMAC-SHA256(per-process salt, hub || 0 || ip), hex: stable per hub, not linkable across hubs.
+  - `ip_hash` = HMAC-SHA256(per-process salt, hub || 0 || key), hex, where key is the IPv4 address or the IPv6 /64
+    (as the per-IP limits count): stable per hub, not linkable across hubs. Wire 6.1 only calls it a salted hash for
+    rate limiting and logs, so keying by /64 stays within the contract.
+  - A viewer closed by the relay-wide buffer budget gets 4013 but no backoff strike: the relay being over budget
+    says nothing about that viewer.
   - Buffer limit applies to each socket. A slow viewer socket is closed with 4013.
   - A relay-wide budget, `maxRelayBufferedBytes` (256 MiB), covers every socket's buffer, daemon queues and held
     messages together, checked every 250 ms and on each upgrade. Past it the largest holders are closed with 4013

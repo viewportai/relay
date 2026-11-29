@@ -120,8 +120,8 @@ API). Every flag except `--open` has a `VIEWPORT_RELAY_*` environment twin; see 
 Behind a reverse proxy or load balancer, pass its address to `--trusted-proxy` (IPs or CIDRs), and have it set
 `X-Forwarded-For`: that is the only header read for the client address (`Forwarded` and `X-Real-IP` are not). Without it the relay
 sees every client as the proxy's address, so the per-IP limits (50 connections, 120 upgrades a minute, backoff)
-silently become one shared limit for everyone. The relay logs `proxy_headers_untrusted` once when `X-Forwarded-For`
-or `X-Real-IP` arrives from a peer that is not a trusted proxy.
+silently become one shared limit for everyone. The relay logs `proxy_headers_untrusted` once when `X-Forwarded-For`,
+`Forwarded` or `X-Real-IP` arrives from a peer that is not a trusted proxy.
 
 ## Use cases
 
@@ -144,7 +144,7 @@ or `X-Real-IP` arrives from a peer that is not a trusted proxy.
   connection counts, message sizes and timing, the `name` a daemon sends at registration (up to 128 characters),
   and the reason text a daemon puts on each channel close, which the relay passes to the viewer. Channel bodies are
   Noise messages between the viewer's key and the daemon's key; the relay never parses them. It passes daemons an `ip_hash` (HMAC with a per-process salt, per
-  hub) rather than the viewer's IP. Hiding metadata from the relay operator is out of scope for v1.
+  hub, of the IPv4 address or the IPv6 /64) rather than the viewer's IP. Hiding metadata from the relay operator is out of scope for v1.
 - **A daemon owns its hub by proof.** Each registration proves the daemon's X25519 key through an HKDF-derived
   proof bound to this relay's origin, so a token holder cannot take another daemon's hub and a relay cannot replay
   a daemon's answer elsewhere. The proof vector is pinned in `test/register.test.ts` and in [DESIGN.md](DESIGN.md).

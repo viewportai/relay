@@ -72,6 +72,22 @@ describe("IPv6 clients count per /64", () => {
     expect(limitKey("1:2:3:4:5:6:192.0.2.1")).toBe("1:2:3:4::/64");
   });
 
+  test("ip_hash is keyed by the /64 too: one IPv6 holder looks like one client to the daemon", async () => {
+    r = await testRelay({ admission: admitAll, trustedProxies: ["127.0.0.1"] });
+    const daemon = await r.daemon();
+    const hashes: string[] = [];
+    const open = [];
+    for (const ip of ["2001:db8::1", "2001:db8::ffff", "2001:db8:0:1::1", "203.0.113.9", "203.0.113.10"]) {
+      const v = raw(`${r.url}/v1/viewer?hub=${daemon.hub}`, { headers: { "x-forwarded-for": ip } });
+      await v.next();
+      hashes.push((await daemon.nextOpen()).ipHash);
+      open.push(v);
+    }
+    for (const v of open) v.ws.terminate();
+    expect(hashes[0]).toBe(hashes[1]); // same /64
+    expect(new Set(hashes).size).toBe(4); // another /64 and each IPv4 address differ
+  });
+
   test("the per-IP connection cap counts a /64 as one client", async () => {
     r = await testRelay({ admission: admitAll, trustedProxies: ["127.0.0.1"], limits: { maxConnectionsPerIp: 1 } });
     const hub = daemonKey().hub;

@@ -342,6 +342,11 @@ describe("limits (wire 6.3)", () => {
     expect(text).toContain(`relay_buffered_bytes_budget ${256 * 1024}`);
     expect(text).toMatch(/^relay_buffered_bytes \d+$/m);
     expect(text).toContain('relay_memory_sheds_total{role="viewer"} 1');
+    // A relay-wide shed is not the viewer's fault: no backoff strike, so it may reattach at once.
+    expect(text).toContain('relay_offenders{key="ip_hub"} 0');
+    expect(text).not.toContain("relay_cuts_total");
+    const again = await r.viewer(daemon.hub);
+    expect(await again.nextStatus()).toBe("relay.hub_online");
   }, 30_000);
 
   test("relay-wide budget: a daemon socket that is the largest holder is closed; its viewers hear hub_offline", async () => {
