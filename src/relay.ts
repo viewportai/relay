@@ -534,7 +534,10 @@ class RelayServer implements Relay {
     if (frame.op === OP.close) {
       if (!viewer) return;
       const close = decodeCloseBody(frame.body);
-      session.conns.delete(frame.conn);
+      // Its frames still in this socket's buffer belong to nobody now, exactly as when the viewer goes itself.
+      this.retire(session, viewer);
+      viewer.held = [];
+      viewer.heldBytes = 0;
       viewer.conn = undefined;
       // The daemon ended this channel: the viewer sees 4100 with the daemon's reason text (wire 6.4).
       this.detachViewer(viewer);
@@ -872,6 +875,16 @@ class RelayServer implements Relay {
   }
 
   /**
+   * Take a viewer off a daemon socket. Its frames still in that socket's buffer are retired: they drain, but count
+   * against nobody, so the viewers left are never cut for them.
+   */
+  private retire(daemon: DaemonSession, viewer: ViewerSession): void {
+    if (viewer.conn !== undefined) daemon.conns.delete(viewer.conn);
+    daemon.retired += viewer.queued;
+    viewer.retiredOn = daemon;
+  }
+
+  /**
    * Viewer socket gone or refused. The daemon hears a `close` frame with the code. `closeSocket` is set when the
    * relay itself ends the socket (slow consumer, text frame); otherwise the socket is already closing.
    */
@@ -884,10 +897,7 @@ class RelayServer implements Relay {
     this.detachViewer(viewer);
     const daemon = viewer.hub.daemon;
     if (viewer.conn !== undefined && daemon && daemon.conns.get(viewer.conn) === viewer) {
-      daemon.conns.delete(viewer.conn);
-      // Its frames still in the daemon socket's buffer are retired: they drain, but count against nobody.
-      daemon.retired += viewer.queued;
-      viewer.retiredOn = daemon;
+      this.retire(daemon, viewer);
       this.sendToDaemon(daemon, encodeFrame(OP.close, viewer.conn, encodeCloseBody(closeCodeForDaemon(code))));
     }
     viewer.conn = undefined;

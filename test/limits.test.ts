@@ -213,6 +213,52 @@ describe("limits (wire 6.3)", () => {
     }, 30_000);
   }
 
+  // A viewer's unflushed frames are retired however its channel ends. When the daemon closed the channel (4100) they
+  // used to stay counted as owned, so the next honest viewer looked over budget and was cut with a backoff strike.
+  for (const how of ["the daemon closes A's channel", "A disconnects itself"] as const) {
+    test(`budget 400 KiB, daemon paused, A queues 250 KiB, ${how}: B's 200 KiB is not cut`, async () => {
+      const budget = 400 * 1024;
+      r = await testRelay({ limits: { maxBufferedBytes: budget } });
+      const daemon = await r.daemon();
+      const viewers = [];
+      for (let i = 0; i < 3; i++) {
+        const v = await r.viewer(daemon.hub);
+        await v.online();
+        viewers.push({ v, conn: (await daemon.nextOpen()).conn });
+      }
+      const [a, b] = viewers as [(typeof viewers)[0], (typeof viewers)[0]];
+      const cuts: number[] = [];
+      void b.v.closed.then((c) => cuts.push(c.code));
+      const sessions = (r.relay as unknown as { sessions: Set<{ kind: string; conn?: number; queued?: number }> })
+        .sessions;
+      const queuedOf = (conn: number) =>
+        [...sessions].find((s) => s.kind === "viewer" && s.conn === conn)?.queued ?? 0;
+      pause(daemon.ws);
+      // Fill the kernel and the 1 MiB unacked window first; then A's frames queue in the relay.
+      const chunk = Buffer.alloc(32 * 1024, 7);
+      for (let i = 0; i < 2_000 && queuedOf(a.conn) < 250 * 1024; i++) {
+        a.v.send(chunk);
+        await sleep(2);
+      }
+      expect(queuedOf(a.conn)).toBeGreaterThanOrEqual(250 * 1024);
+      expect(queuedOf(a.conn)).toBeLessThan(budget);
+      if (how === "A disconnects itself") a.v.close();
+      else daemon.closeConn(a.conn, 4100, "daemon.closed");
+      if (how !== "A disconnects itself") expect((await a.v.closed).code).toBe(CLOSE.channelClosed);
+      await until(() => r.relay.stats().viewers === 2);
+      for (let i = 0; i < 4; i++) {
+        b.v.send(Buffer.alloc(50 * 1024, 1)); // 200 KiB in all: over its fair share only with A's bytes counted
+        await sleep(5);
+      }
+      await sleep(200);
+      expect(cuts).toEqual([]);
+      expect(r.relay.stats().viewers).toBe(2);
+      (daemon.ws as unknown as { _socket: Socket })._socket.resume();
+      daemon.send(b.conn, Buffer.from("still here"));
+      expect((await b.v.next()).toString()).toBe("still here");
+    }, 30_000);
+  }
+
   test("per-IP cap: the next socket hears rate_limited with retry_after_ms, then 4008", async () => {
     r = await testRelay({ limits: { maxConnectionsPerIp: 2 } });
     const hub = daemonKey().hub;
