@@ -3,6 +3,10 @@
 All notable changes to this package are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the package follows semantic versioning.
 
+## [0.1.1] - 2026-11-30
+
+Docs and packaging: absolute links, an Install section and a complete runnable example in the README. No code changes.
+
 ## [0.1.0] - 2026-11-29
 
 The relay rewritten as a standalone, self-hosted service implementing section 6 of the Viewport wire contract v1.

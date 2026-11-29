@@ -1,6 +1,6 @@
 {
   "name": "@viewportai/relay",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Connect Viewport daemons on many machines to viewers anywhere. A small WebSocket router with token auth that routes end-to-end encrypted channels it cannot read.",
   "license": "Apache-2.0",
   "type": "module",

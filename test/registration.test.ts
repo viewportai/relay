@@ -53,7 +53,7 @@ describe("daemon registration (wire 6.1)", () => {
     expect(JSON.parse((await socket.next()) as string)).toEqual({
       type: "registered",
       hub: key.hub,
-      relay: { name: "test-relay", version: "0.1.0" },
+      relay: { name: "test-relay", version: "0.1.1" },
     });
     expect(r.relay.stats()).toMatchObject({ hubs: 1, daemons: 1, pendingDaemons: 0 });
   });

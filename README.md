@@ -99,7 +99,7 @@ Steps 1 to 3 need only this repo, built from source as above. Step 4 is optional
    ```text
    {"time":"2026-11-29T17:19:27.554Z","level":"info","message":"admission","mode":"shared","shared_token":true,"daemon_tokens":0,"viewer_tokens":0}
    {"time":"2026-11-29T17:19:27.555Z","level":"info","message":"listening","url":"ws://127.0.0.1:7072","origin":"ws://127.0.0.1:7072"}
-   viewport-relay 0.1.0 listening on ws://127.0.0.1:7072 (origin ws://127.0.0.1:7072)
+   viewport-relay 0.1.1 listening on ws://127.0.0.1:7072 (origin ws://127.0.0.1:7072)
    ```
 
 2. Open a second terminal in this repo for the rest. The token is set only in the first, so export the same value here:
