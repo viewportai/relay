@@ -21,7 +21,9 @@ Nothing here is published yet.
   requests carrying `X-Forwarded-For`, `Forwarded` or `X-Real-IP`, or a non-loopback `Origin`; or any custom `Admission` function. Tokens via `Authorization: Bearer` or the browser
   subprotocol form `viewport.relay.v1, auth.<token>`.
 - Limits (wire 6.3 defaults, all overridable): message size, per-socket buffer, connections in total, per IP and
-  per hub, upgrades per minute per IP (plain HTTP 429 past twice the limit). Per-IP limits and backoff count an
+  per hub, upgrades per minute per IP (plain HTTP 429 past twice the limit), counted apart for upgrades that pass
+  admission, tokenless upgrades refused and upgrades with a token refused, so a tokenless flood cannot lock token
+  holders on the same IP out. Per-IP limits and backoff count an
   IPv6 client by its /64. A relay-wide buffer budget (`maxRelayBufferedBytes`, 256 MiB) closes the largest holders
   (4013) and refuses upgrades (4008) while over it. Proxy headers from a peer that is not a trusted proxy log one warning per process.
 - Backpressure on the shared daemon socket: per-viewer accounting that cuts the viewer over its fair share (4013),

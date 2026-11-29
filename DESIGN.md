@@ -156,6 +156,13 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     a TLS handshake) must arrive within `headersTimeoutMs` (10 s), a request within twice that, and the server holds
     at most `maxConnections + maxPendingSockets` sockets. Session caps never see these sockets, so an embedder
     calling `handleUpgrade` on its own server must apply equivalent limits itself.
+  - The upgrade rate (`upgradesPerMinutePerIp`, 120) is three budgets per IP key: upgrades that pass admission,
+    upgrades with no token that are refused (before or by admission), and upgrades with a token that are refused.
+    A tokenless flood never spends a token holder's budget, and a guessing run with wrong tokens is held to the
+    limit; past it only tokens already admitted from that IP still reach admission. Each refuses with 4008 and
+    `retry_after_ms`, then plain HTTP 429 past twice the limit.
+  - Log lines a peer can trigger at will (refused sockets, failed admissions, failed registrations) are limited to
+    one per IP key, or one in all for global events, per minute, with a `suppressed` count; metrics count every one.
   - Per-IP limits (connections, upgrade rate, backoff) key an IPv4 client by its address and an IPv6 client by its
     /64, since one holder usually gets a whole /64. `ip_hash` is keyed the same way.
   - The client IP is the socket peer unless that peer is listed in `trustedProxies`. Behind a proxy that is not

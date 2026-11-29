@@ -22,6 +22,7 @@ import {
   FixedWindowRateLimiter,
   MAX_TIMER_MS,
   OffenderTable,
+  RecentTokens,
   type RelayLimits,
   resolveLimits,
 } from "./limits.js";
@@ -223,7 +224,11 @@ class RelayServer implements Relay {
   private readonly logger: Logger;
   private readonly clock: Clock;
   private readonly isTrustedProxy: (ip: string) => boolean;
+  /** Upgrades that passed admission, per IP key. */
   private readonly limiter: FixedWindowRateLimiter;
+  /** Upgrades refused before or by admission, per IP key: without a token, and with one (DESIGN, SECURITY). */
+  private readonly failed: { anonymous: FixedWindowRateLimiter; token: FixedWindowRateLimiter };
+  private readonly recentTokens = new RecentTokens();
   /** Keyed by (IP, hub): never by token, which many viewers may share, nor by IP alone (offices, CGNAT). */
   private readonly offenders: OffenderTable;
   private readonly slowDaemonMs: number;
@@ -265,6 +270,10 @@ class RelayServer implements Relay {
     this.isTrustedProxy = trustedProxyMatcher(proxies);
     if (options.publicUrl !== undefined) this.publicOrigin = relayOrigin(options.publicUrl);
     this.limiter = new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000);
+    this.failed = {
+      anonymous: new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000),
+      token: new FixedWindowRateLimiter(this.limits.upgradesPerMinutePerIp, 60_000),
+    };
     this.offenders = new OffenderTable({ graceStrikes: 1, ...options.backoff });
     this.guard = new SocketGuard({
       maxPending: this.limits.maxPendingSockets,
@@ -405,6 +414,8 @@ class RelayServer implements Relay {
         admission: this.admission,
         isTrustedProxy: this.isTrustedProxy,
         limiter: this.limiter,
+        failed: this.failed,
+        recentTokens: this.recentTokens,
         now: () => this.clock.now(),
         wss: this.wss,
         originKnown: () => this.publicOrigin !== undefined,
@@ -551,6 +562,8 @@ class RelayServer implements Relay {
       }
     }
     this.limiter.sweep(now);
+    this.failed.anonymous.sweep(now);
+    this.failed.token.sweep(now);
     for (const line of this.logLimit.sweep(now)) this.logger[line.level](line.event, line.fields);
     this.offenders.sweep(now);
   }

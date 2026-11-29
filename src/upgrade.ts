@@ -4,9 +4,9 @@ import type { WebSocket, WebSocketServer } from "ws";
 import type { Admission, AdmissionResult, Role } from "./admission.js";
 import { CLOSE, CLOSE_REASON } from "./errors.js";
 import { requestPath } from "./http.js";
-import type { FixedWindowRateLimiter, RelayLimits } from "./limits.js";
+import type { FixedWindowRateLimiter, RecentTokens, RelayLimits } from "./limits.js";
 import { HUB_ID } from "./register.js";
-import { isTokenChars, limitKey, resolveClientIp } from "./security.js";
+import { isTokenChars, limitKey, resolveClientIp, sha256 } from "./security.js";
 
 export const SUBPROTOCOL = "viewport.relay.v1";
 /** `retry_after_ms` sent when a connection cap (not the upgrade rate) refuses a socket. */
@@ -51,7 +51,17 @@ interface UpgradeHost {
   limits: RelayLimits;
   admission: Admission;
   isTrustedProxy: (ip: string) => boolean;
+  /** Upgrades that passed admission, per IP key. */
   limiter: FixedWindowRateLimiter;
+  /**
+   * Upgrades refused before or by admission, per IP key, kept apart from `limiter` so a flood without a valid token
+   * never spends the budget of token holders on the same IP. Upgrades with no token and upgrades with a token are
+   * counted apart too: a tokenless flood cannot slow a token holder, and a guessing run cannot slow anyone already
+   * admitted from that IP (`recentTokens`).
+   */
+  failed: { anonymous: FixedWindowRateLimiter; token: FixedWindowRateLimiter };
+  /** Tokens admitted recently per IP key: they still reach admission while that IP's failed budget is spent. */
+  recentTokens: RecentTokens;
   now(): number;
   wss: Record<Role, WebSocketServer>;
   /** False while the relay has no public origin (no public_url and not listening): daemons are refused. */
@@ -152,18 +162,38 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
     rejectWithClose(wss, req, socket, head, code, retryAfterMs);
   };
 
-  const rate = host.limiter.hit(limitKey(ip), host.now());
-  if (!rate.allowed) {
-    // Past twice the limit, stop paying for WebSocket handshakes: plain 429.
+  const key = limitKey(ip);
+  const auth = parseUpgradeAuth(req.headers.authorization, req.headers["sec-websocket-protocol"]);
+  const token = auth.ok ? auth.token : undefined;
+  const failedBucket = token === undefined ? host.failed.anonymous : host.failed.token;
+  const digest = token === undefined ? undefined : sha256(token).toString("base64url");
+  /** Over a budget: a 4008 with retry_after_ms, and past twice the budget a plain 429 that skips the handshake. */
+  const limited = (rate: { retryAfterMs: number; overBy: number }, result: string) => {
     if (rate.overBy > host.limits.upgradesPerMinutePerIp) {
-      host.count("relay_upgrades_total", { role, result: "rate_limited_http" });
+      host.refused?.();
+      host.count("relay_upgrades_total", { role, result: `${result}_http` });
       return rejectHttp(socket, "429 Too Many Requests", [`Retry-After: ${Math.ceil(rate.retryAfterMs / 1000)}\r\n`]);
     }
-    return reject("rate_limited", CLOSE.rateLimited, rate.retryAfterMs);
+    return reject(result, CLOSE.rateLimited, rate.retryAfterMs);
+  };
+  /** Refused before or by admission: counts toward this IP's failed budget, never the admitted one. */
+  const fail = (result: string, code: number, retryAfterMs?: number) => {
+    failedBucket.hit(key, host.now());
+    return reject(result, code, retryAfterMs);
+  };
+
+  // An IP that has spent its failed budget is refused before admission, except for a token already admitted from it.
+  if (!failedBucket.peek(key, host.now()).allowed && !(digest !== undefined && host.recentTokens.has(key, digest))) {
+    const rate = failedBucket.hit(key, host.now());
+    if (!rate.allowed) return limited(rate, "rate_limited_failed");
+  }
+  // Admitted upgrades have their own budget. Only admitted upgrades fill it, so only token holders can spend it.
+  if (!host.limiter.peek(key, host.now()).allowed) {
+    const rate = host.limiter.hit(key, host.now());
+    if (!rate.allowed) return limited(rate, "rate_limited");
   }
 
-  const auth = parseUpgradeAuth(req.headers.authorization, req.headers["sec-websocket-protocol"]);
-  if (!auth.ok) return reject("unauthorized", CLOSE.unauthorized);
+  if (!auth.ok) return fail("unauthorized", CLOSE.unauthorized);
 
   let hub: string | undefined;
   if (role === "viewer") {
@@ -176,14 +206,14 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
   // keyed by token (one token may serve every viewer) nor by IP alone (an office or CGNAT shares one).
   if (hub) {
     const wait = host.backoff(ip, hub);
-    if (wait > 0) return reject("backoff", CLOSE.rateLimited, wait);
+    if (wait > 0) return fail("backoff", CLOSE.rateLimited, wait);
   }
 
   // Upgrades waiting on admission hold sockets too: they count toward the total cap before admission is asked.
   if (host.connectionCount() >= host.limits.maxConnections) {
-    return reject("cap_total", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+    return fail("cap_total", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
   }
-  if (host.overMemory?.()) return reject("memory", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
+  if (host.overMemory?.()) return fail("memory", CLOSE.rateLimited, CAP_RETRY_AFTER_MS);
 
   // Admission gets registerTimeoutMs to answer; past it the socket is refused with 1011 and its signal aborts.
   let decision: AdmissionResult;
@@ -214,17 +244,21 @@ export async function handleUpgrade(host: UpgradeHost, req: IncomingMessage, soc
       ip,
       error: error instanceof Error ? error.message : String(error),
     });
-    return reject(timeout ? "admission_timeout" : "admission_error", CLOSE.internalError);
+    return fail(timeout ? "admission_timeout" : "admission_error", CLOSE.internalError);
   } finally {
     clearTimeout(timer);
   }
   if (socket.destroyed) return;
   if (!decision.ok) {
-    return reject(
+    return fail(
       decision.code === "relay.forbidden" ? "forbidden" : "unauthorized",
       decision.code === "relay.forbidden" ? CLOSE.forbidden : CLOSE.unauthorized,
     );
   }
+  // Admitted: from here the upgrade spends the admitted budget, and its token is remembered for this IP.
+  const admitted = host.limiter.hit(key, host.now());
+  if (!admitted.allowed) return reject("rate_limited", CLOSE.rateLimited, admitted.retryAfterMs);
+  if (digest !== undefined) host.recentTokens.remember(key, digest);
   if (role === "viewer" && !hub) return reject("hub_unknown", CLOSE.hubUnknown);
   if (role === "daemon" && !host.originKnown()) {
     host.limitedWarn("daemon_refused_no_origin", ip, { ip });

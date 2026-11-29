@@ -2,7 +2,7 @@ import type { Socket } from "node:net";
 import { afterEach, describe, expect, test } from "vitest";
 import type { WebSocket } from "ws";
 import { CLOSE } from "../src/errors.js";
-import { DEFAULT_LIMITS, FixedWindowRateLimiter, resolveLimits } from "../src/limits.js";
+import { DEFAULT_LIMITS, FixedWindowRateLimiter, RecentTokens, resolveLimits } from "../src/limits.js";
 import { daemonKey, decodeCloseBody, OP, type TestRelay, testRelay } from "../src/testing/index.js";
 import { raw, sleep, until } from "./helpers.js";
 
@@ -536,5 +536,30 @@ describe("FixedWindowRateLimiter", () => {
     expect(limiter.size).toBe(2);
     limiter.sweep(5000);
     expect(limiter.size).toBe(0);
+  });
+
+  test("peek reports what a hit would get without counting", () => {
+    const limiter = new FixedWindowRateLimiter(1, 1000);
+    expect(limiter.peek("a", 0)).toEqual({ allowed: true });
+    limiter.hit("a", 0);
+    expect(limiter.peek("a", 100)).toEqual({ allowed: false, retryAfterMs: 900, overBy: 0 });
+    expect(limiter.peek("a", 100)).toEqual({ allowed: false, retryAfterMs: 900, overBy: 0 });
+    expect(limiter.peek("a", 1000)).toEqual({ allowed: true });
+  });
+});
+
+describe("RecentTokens", () => {
+  test("remembers a few digests per key and a bounded number of keys", () => {
+    const tokens = new RecentTokens(2, 2);
+    tokens.remember("a", "d1");
+    tokens.remember("a", "d2");
+    tokens.remember("a", "d3"); // drops d1
+    expect([tokens.has("a", "d1"), tokens.has("a", "d2"), tokens.has("a", "d3")]).toEqual([false, true, true]);
+    expect(tokens.has("b", "d2")).toBe(false);
+    tokens.remember("b", "d1");
+    tokens.remember("c", "d1"); // evicts a, the least recently admitted
+    expect(tokens.size).toBe(2);
+    expect(tokens.has("a", "d2")).toBe(false);
+    expect(tokens.has("c", "d1")).toBe(true);
   });
 });
