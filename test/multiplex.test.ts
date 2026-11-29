@@ -2,7 +2,7 @@ import { randomBytes } from "node:crypto";
 import { afterEach, describe, expect, test } from "vitest";
 import { CLOSE } from "../src/errors.js";
 import { decodeCloseBody, encodeFrame, OP, type TestRelay, testRelay } from "../src/testing/index.js";
-import { raw, sleep, until } from "./helpers.js";
+import { ADMIN_TOKEN, raw, sleep, until } from "./helpers.js";
 
 let r: TestRelay;
 afterEach(async () => {
@@ -73,7 +73,7 @@ describe("multiplexing (wire 6.1)", () => {
     await viewer.online();
     const { conn } = await daemon.nextOpen();
     const bodies = [
-      Buffer.alloc(0),
+      Buffer.from([0x00]), // one byte, not a known tag
       Buffer.from([0xff, 0x00, 0x10, 0x11, 0x12]), // unknown L2 tag, relay op bytes inside
       Buffer.from('{"type":"register"}'), // looks like relay control
       Buffer.from([0x01, ...Buffer.from('{"v":1,"mode":"session"}')]), // a preamble
@@ -88,6 +88,29 @@ describe("multiplexing (wire 6.1)", () => {
       daemon.send(conn, body);
       expect((await viewer.next()).equals(body)).toBe(true);
     }
+  });
+
+  // Every L2 message starts with a one-byte tag (wire 4.1), so an empty one is never valid. It is dropped rather
+  // than queued: forwarding it would cost the relay a queue entry for nothing.
+  test("zero-length data messages are dropped in both directions, and the channel carries on", async () => {
+    r = await testRelay({ adminToken: ADMIN_TOKEN });
+    const daemon = await r.daemon();
+    const viewer = await r.viewer(daemon.hub);
+    await viewer.online();
+    const { conn } = await daemon.nextOpen();
+    for (let i = 0; i < 3; i++) viewer.send(Buffer.alloc(0));
+    viewer.send(Buffer.from([0x03, 1]));
+    const frame = await daemon.nextFrame();
+    expect(frame.op).toBe(OP.data);
+    expect(frame.body.equals(Buffer.from([0x03, 1]))).toBe(true);
+    for (let i = 0; i < 3; i++) daemon.send(conn, Buffer.alloc(0));
+    daemon.send(conn, Buffer.from([0x03, 2]));
+    expect((await viewer.next()).equals(Buffer.from([0x03, 2]))).toBe(true);
+    const res = await fetch(`${r.url.replace("ws://", "http://")}/metrics`, {
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}` },
+    });
+    expect(await res.text()).toContain('relay_dropped_frames_total{reason="empty"} 6');
+    expect(r.relay.stats()).toMatchObject({ daemons: 1, viewers: 1 });
   });
 
   test("a daemon close ends the viewer socket with 4100 and the daemon's reason", async () => {

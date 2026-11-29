@@ -10,8 +10,11 @@ const MAX_UNACKED = 1024 * KIB;
 
 interface Internals {
   forward(daemon: unknown, viewer: unknown, data: Buffer): void;
+  onViewerMessage(viewer: unknown, data: Buffer, isBinary: boolean): void;
   pump(daemon: unknown): void;
   onAck(daemon: unknown, data: Buffer): void;
+  checkPressure(daemon: unknown): void;
+  holding(session: unknown): number;
 }
 
 /** A daemon socket: `drainPerStep` bytes leave its buffer per step; pongs come back `rttSteps` steps after a ping. */
@@ -22,6 +25,7 @@ function fakeDaemonSocket(opts: { drainPerStep: number; rttSteps: number; pong: 
   let pinged = 0;
   const ws = {
     bufferedAmount: 0,
+    closedWith: undefined as number | undefined,
     send(frame: Buffer, _opts: unknown, done: () => void) {
       ws.bufferedAmount += frame.byteLength;
       writes.push({ bytes: frame.byteLength, done });
@@ -31,7 +35,9 @@ function fakeDaemonSocket(opts: { drainPerStep: number; rttSteps: number; pong: 
       pings.push({ data: Buffer.from(data), due: step + opts.rttSteps });
     },
     terminate() {},
-    close() {},
+    close(code: number) {
+      ws.closedWith ??= code;
+    },
     on() {},
   };
   return {
@@ -71,21 +77,28 @@ function setup(sock: ReturnType<typeof fakeDaemonSocket>, clock: { now: number }
     nextConn: 2,
     conns: new Map<number, unknown>(),
     retired: 0,
-    gatedSince: undefined,
-    gateTimer: undefined,
+    gatedSince: undefined as number | undefined,
     drainMark: 0,
     drainedAt: 0,
     probedAt: 0,
     outbox: [] as unknown[],
     outboxBytes: 0,
+    socketBytes: 0,
+    socketItems: 0,
     written: 0,
     acked: 0,
     acks: [] as unknown[],
+    beats: [] as Buffer[],
+    stalledSince: undefined as number | undefined,
+    stallTimer: undefined as NodeJS.Timeout | undefined,
+    gateTimer: undefined as NodeJS.Timeout | undefined,
   };
   hub.daemon = daemon;
+  made.push(daemon);
   const viewerWs = {
     isPaused: false,
     bufferedAmount: 0,
+    closedWith: undefined as number | undefined,
     pause() {
       viewerWs.isPaused = true;
     },
@@ -93,7 +106,9 @@ function setup(sock: ReturnType<typeof fakeDaemonSocket>, clock: { now: number }
       viewerWs.isPaused = false;
     },
     send() {},
-    close() {},
+    close(code: number) {
+      viewerWs.closedWith ??= code;
+    },
     terminate() {},
   };
   const viewer = {
@@ -109,6 +124,7 @@ function setup(sock: ReturnType<typeof fakeDaemonSocket>, clock: { now: number }
     retiredOn: undefined,
     held: [],
     heldBytes: 0,
+    outBytes: 0,
   };
   hub.viewers.add(viewer);
   daemon.conns.set(1, viewer);
@@ -116,7 +132,14 @@ function setup(sock: ReturnType<typeof fakeDaemonSocket>, clock: { now: number }
 }
 
 let relay: Relay | undefined;
+/** Fake daemons made by `setup`: their stall and gate timers are stopped after each test. */
+const made: { done: boolean; stallTimer?: NodeJS.Timeout; gateTimer?: NodeJS.Timeout }[] = [];
 afterEach(async () => {
+  for (const d of made.splice(0)) {
+    d.done = true;
+    clearTimeout(d.stallTimer);
+    clearInterval(d.gateTimer);
+  }
   await relay?.close();
   relay = undefined;
 });
@@ -208,5 +231,91 @@ describe("acked write window", () => {
     expect(daemon.gatedSince).toBeUndefined();
     expect(maxQueued).toBeLessThan(1024 * KIB);
     expect(daemon.written).toBeGreaterThan(sent - MAX_UNACKED - 2 * WINDOW);
+  });
+
+  // A daemon that never pongs a nonce it was sent, whatever pongs of its own it sends, is closed once its window
+  // has been full for slowDaemonMs, even with nothing held back (wire 6.3).
+  test("a full window with only unsolicited pongs is closed with 4013 at slowDaemonMs, gated or not", () => {
+    const clock = { now: 0 };
+    const sock = fakeDaemonSocket({ drainPerStep: 1024 * KIB, rttSteps: 1, pong: false });
+    const { internals, daemon, viewer, onPong } = setup(sock, clock);
+    for (let i = 0; i < 1_100; i++) internals.forward(daemon, viewer, Buffer.alloc(KIB));
+    daemon.alive = false;
+    const slowDaemonMs = 10_000;
+    for (let t = 0; t < slowDaemonMs; t += 100) {
+      sock.tick(onPong);
+      onPong(Buffer.alloc(0));
+      onPong(Buffer.concat([Buffer.of(0x61), Buffer.alloc(8, t % 256)]));
+      onPong(Buffer.concat([Buffer.of(0x68), Buffer.alloc(8, t % 256)]));
+      internals.checkPressure(daemon);
+      expect(sock.ws.closedWith).toBeUndefined();
+      clock.now += 100;
+    }
+    expect(daemon.written - daemon.acked).toBeGreaterThanOrEqual(MAX_UNACKED);
+    expect(daemon.gatedSince).toBeUndefined();
+    expect(daemon.alive).toBe(false);
+    internals.checkPressure(daemon);
+    expect(sock.ws.closedWith).toBe(4013);
+    expect(daemon.done).toBe(true);
+  });
+
+  // Ack progress restarts the stall clock: a daemon that acks within slowDaemonMs each time is never closed for it.
+  test("an ack within slowDaemonMs restarts the stall clock", () => {
+    const clock = { now: 0 };
+    const sock = fakeDaemonSocket({ drainPerStep: 1024 * KIB, rttSteps: 1, pong: false });
+    const { internals, daemon, viewer, onPong } = setup(sock, clock);
+    for (let i = 0; i < 2_000; i++) internals.forward(daemon, viewer, Buffer.alloc(KIB));
+    sock.tick(onPong);
+    for (let round = 0; round < 5; round++) {
+      clock.now += 9_000;
+      internals.checkPressure(daemon);
+      expect(sock.ws.closedWith).toBeUndefined();
+      const ack = (daemon.acks as { nonce: Buffer }[])[0]!;
+      onPong(Buffer.concat([Buffer.of(0x61), ack.nonce]));
+      sock.tick(onPong);
+    }
+    expect(daemon.done).toBe(false);
+  });
+
+  // The flood that crashed the relay: 1-byte messages to a daemon that reads nothing. Each frame is charged 256
+  // bytes, so the frame cap gates the hub (8,192 frames) long before twice the byte budget, the paused viewer's held
+  // messages overflow and it is cut, and every count the budgets use includes the per-frame charge.
+  test("1-byte messages to a daemon that reads nothing are charged per frame, gated, and the flooder cut", () => {
+    const clock = { now: 0 };
+    const sock = fakeDaemonSocket({ drainPerStep: 0, rttSteps: 1, pong: false });
+    const { internals, daemon, viewer } = setup(sock, clock);
+    const one = Buffer.from([0x03]);
+    let sent = 0;
+    let peakItems = 0;
+    let peakCharged = 0;
+    while (!viewer.done && sent < 200_000) {
+      internals.onViewerMessage(viewer, one, true);
+      sent++;
+      const items = daemon.outbox.length + daemon.socketItems;
+      const charged = internals.holding(daemon) + internals.holding(viewer);
+      expect(charged).toBeGreaterThanOrEqual(256 * (items + viewer.held.length));
+      peakItems = Math.max(peakItems, items);
+      peakCharged = Math.max(peakCharged, charged);
+    }
+    expect(daemon.gatedSince).toBeDefined();
+    expect(viewer.done).toBe(true);
+    expect(viewer.ws.closedWith).toBe(4013);
+    expect(sent).toBeLessThan(10_000);
+    // The frame that crossed the gate, then the close frame for the cut viewer.
+    expect(peakItems).toBeLessThanOrEqual(8_192 + 2);
+    // Two maximum messages of held traffic on top of the queue, and the queue at the frame cap's gate.
+    expect(peakCharged).toBeLessThanOrEqual(256 * (8_192 + 2) + 2 * 65_600 + 256);
+  });
+
+  // A daemon socket never holds more than MAX_DAEMON_ITEMS frames: control frames queued while gated count too.
+  test("past the frame cap the daemon is closed with 4013", () => {
+    const clock = { now: 0 };
+    const sock = fakeDaemonSocket({ drainPerStep: 0, rttSteps: 1, pong: false });
+    const { internals, daemon, viewer } = setup(sock, clock);
+    const send = (internals as unknown as { sendToDaemon(d: unknown, f: Buffer): void }).sendToDaemon.bind(internals);
+    for (let i = 0; i < 16_385 && !daemon.done; i++) send(daemon, Buffer.alloc(5));
+    internals.checkPressure(daemon);
+    expect(sock.ws.closedWith).toBe(4013);
+    expect(viewer.done).toBe(false);
   });
 });

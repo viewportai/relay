@@ -55,6 +55,20 @@ Nothing here is published yet.
   `make check`.
 - A fixed registration proof vector (RFC 7748 keys), pinned in tests and in DESIGN.md.
 
+### Security
+
+- Buffer budgets charge each queued or held message at least 256 bytes (per viewer, per daemon socket and
+  relay-wide), and a daemon socket holds at most 16,384 frames (held back past 8,192, closed with 4013 past
+  16,384). Before, a token holder pairing a daemon that stopped reading with its own viewer sending 1-byte messages
+  grew the heap until the process aborted while `relay_buffered_bytes` read under 40 MB.
+- Zero-length data messages are dropped, from viewers and in daemon `data` frames, and counted in
+  `relay_dropped_frames_total{reason="empty"}`: every L2 message starts with a tag byte (wire 4.1), so an empty
+  one is never valid, and forwarding it only cost the relay a queue entry.
+- A daemon's heartbeat pings carry a random nonce, and only a pong echoing it (or an ack ping's nonce) proves the
+  daemon alive. Unsolicited pongs no longer keep a daemon that stopped reading connected.
+- A daemon whose 1 MiB unacked window is full and that acks nothing for `slowDaemonMs` (10 s) is closed with 4013,
+  whether its viewers are held back or not, as wire 6.3 says.
+
 ### Known limits
 
 Security-relevant limits are listed in [SECURITY.md](SECURITY.md#known-limits). Operational ones:

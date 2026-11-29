@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs/promises";
 import { createServer } from "node:http";
 import type { Socket } from "node:net";
@@ -35,10 +36,15 @@ function unwritten(ws: WebSocket): number {
 
 /** The relay's own daemon socket buffer, read off its sessions (independent of any metric). */
 function daemonBuffered(): number {
-  const sessions = (r.relay as unknown as { sessions: Set<{ kind: string; ws: WebSocket; outboxBytes?: number }> })
-    .sessions;
+  const sessions = (
+    r.relay as unknown as {
+      sessions: Set<{ kind: string; ws: WebSocket; outboxBytes?: number; socketBytes?: number }>;
+    }
+  ).sessions;
   let total = 0;
-  for (const s of sessions) if (s.kind === "daemon") total += (s.outboxBytes ?? 0) + s.ws.bufferedAmount;
+  for (const s of sessions) {
+    if (s.kind === "daemon") total += (s.outboxBytes ?? 0) + Math.max(s.ws.bufferedAmount, s.socketBytes ?? 0);
+  }
   return total;
 }
 
@@ -737,5 +743,156 @@ describe("gated hubs over time", () => {
       if (frame.op === OP.data) frames++;
     }
     expect(closed).toEqual([]);
+  }, 30_000);
+});
+
+// Each queued frame costs the relay a few hundred bytes of heap whatever its payload, so every budget charges it at
+// least 256 bytes, a daemon socket holds a bounded number of frames, and only pongs echoing a nonce the relay sent
+// prove a daemon alive. Before this, a token holder pairing a daemon that stopped reading (but sent pongs of its own)
+// with its own viewer sending 1-byte messages grew the heap without limit while the counted bytes stayed small.
+describe("tiny messages and unsolicited pongs", () => {
+  interface Counted {
+    kind: string;
+    ws: WebSocket;
+    outboxBytes?: number;
+    socketBytes?: number;
+    socketItems?: number;
+    outbox?: unknown[];
+  }
+  const internals = () => r.relay as unknown as { sessions: Set<Counted>; bufferedTotal(): number; heartbeat(): void };
+  const daemonItems = () => {
+    let items = 0;
+    for (const s of internals().sessions)
+      if (s.kind === "daemon") items += (s.outbox?.length ?? 0) + (s.socketItems ?? 0);
+    return items;
+  };
+
+  test("many 1-byte viewer messages to a daemon that stops reading are gated and shed; the counted buffer stays bounded", async () => {
+    const budget = 4 * 1024 * 1024; // the default
+    r = await testRelay({ adminToken: ADMIN_TOKEN, slowDaemonMs: 1_000 });
+    const daemon = await r.daemon();
+    const viewer = await r.viewer(daemon.hub);
+    await viewer.online();
+    await daemon.nextOpen();
+    let daemonCode: number | undefined;
+    void daemon.closed.then((c) => {
+      daemonCode = c.code;
+    });
+    let viewerCut = false;
+    void viewer.closed.then(() => {
+      viewerCut = true;
+    });
+    socket(daemon.ws).pause();
+    const one = Buffer.from([0x03]);
+    let peakTotal = 0;
+    let peakItems = 0;
+    let chargedAtPeak = 0;
+    for (let batch = 0; batch < 60 && !viewerCut && daemonCode === undefined; batch++) {
+      for (let i = 0; i < 1_000; i++) viewer.send(one);
+      await sleep(2);
+      const items = daemonItems();
+      if (items > peakItems) {
+        peakItems = items;
+        chargedAtPeak = daemonBuffered();
+      }
+      peakTotal = Math.max(peakTotal, internals().bufferedTotal());
+    }
+    const deadline = Date.now() + 10_000;
+    while (((await metrics()).get("relay_slow_daemons_total") ?? 0) < 1 && Date.now() < deadline) {
+      peakTotal = Math.max(peakTotal, internals().bufferedTotal());
+      peakItems = Math.max(peakItems, daemonItems());
+      await sleep(20);
+    }
+    const m = await metrics();
+    // Held back at half the frame cap (8,192 frames), long before twice the byte budget, then shed for not draining.
+    expect(m.get("relay_gated_total")).toBeGreaterThanOrEqual(1);
+    expect(m.get("relay_slow_daemons_total")).toBe(1);
+    expect(peakItems).toBeGreaterThan(4_096);
+    expect(peakItems).toBeLessThanOrEqual(16_384);
+    // Every queued frame was charged at least 256 bytes, and the relay-wide count stayed within the budget's bound.
+    expect(chargedAtPeak).toBeGreaterThanOrEqual(256 * peakItems);
+    expect(peakTotal).toBeLessThanOrEqual(2 * budget);
+    socket(daemon.ws).resume();
+    await until(() => daemonCode !== undefined, 10_000);
+    expect(daemonCode).toBe(CLOSE.slowConsumer);
+    expect(r.relay.stats().daemons).toBe(0);
+    expect(internals().bufferedTotal()).toBeLessThan(64 * 1024);
+  }, 60_000);
+
+  test("a daemon that reads but sends only pongs of its own is closed with 4013 within slowDaemonMs of a full window, ungated", async () => {
+    const slowDaemonMs = 400;
+    r = await testRelay({ adminToken: ADMIN_TOKEN, slowDaemonMs });
+    const daemon = await r.daemon();
+    const viewer = await r.viewer(daemon.hub);
+    await viewer.online();
+    await daemon.nextOpen();
+    // It keeps reading (so nothing backs up in the kernel) but never echoes a ping; it sends pongs nobody asked for.
+    (daemon.ws as unknown as { _autoPong: boolean })._autoPong = false;
+    const forgedAck = Buffer.concat([Buffer.of(0x61), randomBytes(8)]);
+    const forgedBeat = Buffer.concat([Buffer.of(0x68), randomBytes(8)]);
+    const pongs = setInterval(() => {
+      daemon.ws.pong(Buffer.alloc(0));
+      daemon.ws.pong(forgedAck);
+      daemon.ws.pong(forgedBeat);
+    }, 20);
+    try {
+      let daemonCode: number | undefined;
+      void daemon.closed.then((c) => {
+        daemonCode = c.code;
+      });
+      // 5,000 one-byte messages: charged 256 bytes each, they fill the 1 MiB unacked window (4,096 frames) but stay
+      // far under the gate (8,192 frames, twice the 4 MiB budget).
+      const one = Buffer.from([0x03]);
+      for (let i = 0; i < 5_000; i++) viewer.send(one);
+      await until(() => daemonItems() > 0 && daemonItems() < 8_192, 5_000);
+      const filled = Date.now();
+      await until(() => daemonCode !== undefined, slowDaemonMs + 5_000);
+      expect(daemonCode).toBe(CLOSE.slowConsumer);
+      expect(Date.now() - filled).toBeLessThan(slowDaemonMs + 4_000);
+      const m = await metrics();
+      expect(m.get("relay_slow_daemons_total")).toBe(1);
+      expect(m.get("relay_gated_total") ?? 0).toBe(0);
+      expect(r.relay.stats()).toMatchObject({ daemons: 0, viewers: 1 });
+    } finally {
+      clearInterval(pongs);
+    }
+  }, 30_000);
+
+  // The heartbeat rounds are driven by hand (see "paused viewers and a gated daemon outlive missed pings").
+  test("a daemon that answers no heartbeat but sends pongs of its own is cut; one that echoes them stays", async () => {
+    r = await testRelay({ adminToken: ADMIN_TOKEN, limits: { pingIntervalMs: 30_000 } });
+    const silent = await r.daemon();
+    const honest = await r.daemon();
+    let silentGone = false;
+    let honestGone = false;
+    void silent.closed.then(() => {
+      silentGone = true;
+    });
+    void honest.closed.then(() => {
+      honestGone = true;
+    });
+    socket(silent.ws).pause(); // reads nothing, so it never sees a ping
+    const forgedBeat = Buffer.concat([Buffer.of(0x68), randomBytes(8)]);
+    const pongs = setInterval(() => {
+      silent.ws.pong(Buffer.alloc(0));
+      silent.ws.pong(forgedBeat);
+    }, 10);
+    try {
+      for (let round = 0; round < 4 && !silentGone; round++) {
+        internals().heartbeat();
+        await sleep(100);
+      }
+      await until(() => r.relay.stats().daemons === 1, 5_000);
+      expect(honestGone).toBe(false);
+      for (let round = 0; round < 4; round++) {
+        internals().heartbeat();
+        await sleep(100);
+      }
+      expect(honestGone).toBe(false);
+      expect(r.relay.stats().daemons).toBe(1);
+    } finally {
+      clearInterval(pongs);
+      socket(silent.ws).resume();
+    }
   }, 30_000);
 });

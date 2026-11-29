@@ -216,6 +216,13 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
   - A viewer closed by the relay-wide buffer budget gets 4013 but no backoff strike: the relay being over budget
     says nothing about that viewer.
   - Buffer limit applies to each socket. A slow viewer socket is closed with 4013.
+  - Every budget (per viewer, per daemon socket, relay-wide) charges each queued or held message at least 256
+    bytes, whatever its payload: a message costs the relay a Buffer, a queue entry and a write request, a few
+    hundred bytes of heap, and counting payload bytes alone let a flood of 1-byte messages grow the heap far past
+    budgets that read under 40 MB. A daemon socket also holds at most 16,384 frames (queue plus writes not yet
+    complete): past 8,192 it is gated as at twice the byte budget, past 16,384 closed with 4013, so a large
+    `maxBufferedBytes` cannot admit millions of tiny frames. An empty data message (from a viewer or in a daemon
+    `data` frame) is dropped: every L2 message starts with a tag byte (wire 4.1), and the relay checks only length.
   - A relay-wide budget, `maxRelayBufferedBytes` (256 MiB), covers every socket's buffer, daemon queues and held
     messages together, checked every 250 ms and on each upgrade. Past it the largest holders are closed with 4013
     and terminated at once (the close frame would only queue behind what they hold) until the total is under it,
@@ -224,7 +231,9 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     `relay_buffered_bytes` and `relay_buffered_bytes_budget`. Not counted: ws's buffer for a message still arriving
     in fragments, up to `maxMessageBytes` per socket (bounded by the connection caps).
   - `pingIntervalMs` is at most 30 s: a daemon treats 75 s of silence as a dead link, so two pings must fit inside
-    it with room for one to be late. A peer whose pong is late but whose backlog drained since the last heartbeat
+    it with room for one to be late. A daemon's heartbeat ping carries a random nonce, and only a pong echoing it
+    (or an ack nonce) proves the daemon alive: a daemon that stops reading but sends pongs of its own is not. A peer
+    whose pong is late but whose backlog drained since the last heartbeat
     counts as alive: the ping waits behind that backlog, and wire 6.3 cuts a reading peer only past its budget.
   - The daemon socket is shared by every viewer of its hub, so its buffer is accounted per viewer. Over budget, the
     viewer whose unflushed frames hold the largest share is cut with 4013, but only past its fair share (the budget
@@ -239,7 +248,9 @@ src/testing/         testRelay() (exported as @viewportai/relay/testing), fake d
     (a daemon must pong, wire 6.3). Drain progress then shows on TLS as well as TCP, and in steps of a window rather
     than of the kernel's buffers (Linux wakes a full socket only once a third of its send buffer is free, a megabyte
     or more). 1 MiB carries one viewer at about 5 MB/s over a 200 ms round trip. A daemon that keeps draining,
-    however slowly, is never shed. A dead daemon is found by ping.
+    however slowly, is never shed. A dead daemon is found by ping. A daemon whose 1 MiB window is full and that
+    acks nothing for `slowDaemonMs` is closed with 4013, gated or not: wire 6.3's "a daemon that sends no pongs
+    stalls at the 1 MiB window ... and is closed" holds even when its traffic stays under the gate.
   - A viewer cut for flooding or not reading backs off per (IP, hub), never per token (one token may serve every
     viewer) or per IP alone (offices, CGNAT): the first cut is forgiven, then 2 s doubling to 5 min, forgotten
     10 min after the block ends. The table holds 10,000 keys, least recently cut evicted first; an attacker cut
